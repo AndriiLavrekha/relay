@@ -4,7 +4,32 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProcess } from '../src/process.mjs';
-import { buildReviewData } from '../src/review.mjs';
+import { briefReview, buildReviewData } from '../src/review.mjs';
+import { formatImportReport, formatReviewReport } from '../src/reporting.mjs';
+
+test('failed or absent validation cannot produce a complete review', async () => {
+  for (const passed of [false, null]) {
+    const review = await buildReviewData({ importReport: { resultStatus: 'complete', validation: { passed, results: [] } } });
+    assert.equal(review.partial, true);
+    assert.match(briefReview(review).next, /validation/i);
+  }
+  const validation = { skipped: true, passed: null, results: [] };
+  assert.match(formatImportReport({ validation }), /skipped/i);
+  assert.match(formatReviewReport({ validation }), /skipped/i);
+});
+
+test('workspace links and named criteria remain visible in compact and human review', async () => {
+  const workspaceLinks = [{ path: 'node_modules/lib', resolvesTo: 'packages/lib' }];
+  const validation = { passed: null, partial: true, reason: 'WORKSPACE_LINKS_ACTIVE', workspaceLinks, results: [{ status: 'PASS' }] };
+  const criterion = { id: 'api', text: 'API test', owner: 'worker', checks: ['api'], status: 'unverified' };
+  const review = await buildReviewData({ importReport: { validation, acceptance: { criteria: [criterion] } } });
+  const brief = briefReview(review);
+  assert.deepEqual(brief.validation.workspaceLinks, workspaceLinks);
+  assert.deepEqual(brief.acceptance.criteria, [criterion]);
+  assert.match(brief.next, /workspace/i);
+  assert.match(formatReviewReport(review), /packages\/lib/);
+  assert.doesNotMatch(formatImportReport({ validation }), /withheld for conflict/);
+});
 
 test('buildReviewData combines diff, drift, validation, privacy, and acceptance evidence', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'atb-review-'));

@@ -7,9 +7,9 @@ import { scanSecretText } from './secrets.mjs';
 
 export const MAX_REPORT_UNCOMPRESSED_BYTES = 512 * 1024;
 
-function decodeText(buffer, label) {
+function decodeText(buffer, label, preserveBom = false) {
   if (buffer.includes(0)) throw new AtbError('BINARY_RESULT_UNSUPPORTED', `Binary result files are not supported in v1: ${label}`);
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveBom }).decode(buffer); }
   catch { throw new AtbError('INVALID_UTF8', `Result file is not valid UTF-8: ${label}`); }
 }
 
@@ -50,7 +50,8 @@ export function validateManifest(value) {
 }
 
 export async function inspectResultCapsule(filePath, limits = {}) {
-  const entries = readZip(await readFile(filePath), limits);
+  const archive = await readFile(filePath);
+  const entries = readZip(archive, limits);
   const manifestEntry = entries.get('manifest.json');
   if (!manifestEntry) throw new AtbError('INVALID_RESULT_CAPSULE', 'Result Capsule is missing manifest.json');
   let manifestRaw;
@@ -76,7 +77,7 @@ export async function inspectResultCapsule(filePath, limits = {}) {
       if (observed.sha256 !== decl.sha256) throw resultIntegrityMismatch(decl.path, 'sha256', decl.sha256, observed.sha256);
       if (observed.sizeBytes !== decl.size_bytes) throw resultIntegrityMismatch(decl.path, 'size_bytes', decl.size_bytes, observed.sizeBytes);
     }
-    return { ...decl, content: decodeText(entry, decl.path) };
+    return { ...decl, content: decodeText(entry, decl.path, true) };
   });
   let report = null;
   if (entries.has('REPORT.md')) {
@@ -87,11 +88,14 @@ export async function inspectResultCapsule(filePath, limits = {}) {
     report = decodeText(reportEntry, 'REPORT.md');
   }
   const reportFindings = report === null ? [] : scanSecretText(report);
-  if (!manifest.legacy_integrity && (manifest.status === 'research-only' || manifest.status !== 'complete') && report === null) {
+  if (!manifest.legacy_integrity && manifest.status !== 'complete' && report === null) {
     throw new AtbError('RESULT_REPORT_REQUIRED', `REPORT.md is required for result status ${manifest.status}`);
   }
   if (!manifest.legacy_integrity && manifest.status === 'research-only' && manifest.result_type !== 'research') {
     throw new AtbError('INVALID_RESULT_MANIFEST', 'research-only results must declare result_type research');
+  }
+  if (manifest.status === 'research-only' && files.length) {
+    throw new AtbError('INVALID_RESULT_MANIFEST', 'research-only results cannot contain file operations');
   }
   return {
     manifest,
@@ -99,6 +103,6 @@ export async function inspectResultCapsule(filePath, limits = {}) {
     reportFindings,
     files,
     entryNames: [...entries.keys()],
-    archive_sha256: sha256Buffer(await readFile(filePath)),
+    archive_sha256: sha256Buffer(archive),
   };
 }

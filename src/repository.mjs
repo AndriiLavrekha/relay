@@ -14,7 +14,7 @@ export async function getGitState(repoRoot) {
   const [head, branch, status] = await Promise.all([
     runProcess('git', ['rev-parse', 'HEAD'], { cwd: repoRoot }),
     runProcess('git', ['branch', '--show-current'], { cwd: repoRoot }),
-    runProcess('git', ['status', '--porcelain=v1', '--untracked-files=all'], { cwd: repoRoot }),
+    runProcess('git', ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'], { cwd: repoRoot }),
   ]);
   return {
     head: head.stdout.trim(),

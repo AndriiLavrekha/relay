@@ -129,6 +129,7 @@ export function formatImportReport(report) {
     `Task ID: ${report.taskId}`,
     `Lifecycle: ${report.lifecycle ?? 'unknown'}`,
     `Result status: ${report.resultStatus ?? 'unknown'}`,
+    ...(report.legacy_integrity ? ['Warning (legacy_integrity) — file hashes were not verified.'] : []),
     report.workerReportPath
       ? `Worker Report: present (${report.workerReportPath})`
       : 'Worker Report: not included',
@@ -150,6 +151,7 @@ export function formatImportReport(report) {
   for (const conflict of report.conflicts ?? []) lines.push(`  ${conflict.path}: ${conflict.status}`);
   lines.push('', 'Validation:');
   if (report.validation?.blocked) lines.push(`  Validation blocked: ${report.validation.reason ?? 'UNSPECIFIED'}.`);
+  else if (report.validation?.skipped) lines.push('  Validation skipped by policy.');
   else if (!report.validation || report.validation.results.length === 0) lines.push('  No validation commands discovered.');
   else {
     if (report.validation.policy) lines.push(`  Policy: ${report.validation.policy}`);
@@ -159,7 +161,8 @@ export function formatImportReport(report) {
       if (result.stdoutTruncated || result.stderrTruncated) lines.push(`  ${result.name}: output truncated`);
       if (result.timedOut) lines.push(`  ${result.name}: timed out; tree termination ${result.killMethod ?? 'unknown'}. Raise validationTimeoutMs or set a targeted validationCommands entry in .relay/config.json.`);
     }
-    if (report.validation.partial) lines.push('  Note: validation is partial because one or more returned files were withheld for conflict/scope review.');
+    if (report.conflicts?.length) lines.push('  Note: validation is partial because one or more returned files were withheld for conflict/scope review.');
+    reportValidationChanges(lines, report);
   }
   lines.push('', 'Worker claims:');
   const criteria = report.acceptance?.criteria ?? [];
@@ -177,6 +180,12 @@ export function formatImportReport(report) {
   return `${lines.join('\n')}\n`;
 }
 
+function reportValidationChanges(lines, review) {
+  for (const link of review.validation?.workspaceLinks ?? []) lines.push(`  Workspace link ${link.path} resolves to active ${link.resolvesTo}. Check staged packages directly.`);
+  if (review.validation?.reason === 'VALIDATION_MODIFIED_PROPOSAL') lines.push('  Validation rewrote proposed files. Inspect the changes before retrying.');
+  for (const file of review.validationChanges ?? []) lines.push(`  Changed during validation: ${file.path}`);
+}
+
 export function formatReviewReport(review) {
   const lines = [
     'Relay Review',
@@ -184,6 +193,7 @@ export function formatReviewReport(review) {
     `Lifecycle: ${review.lifecycle ?? 'unknown'}`,
     `Result status: ${review.result?.status ?? 'unknown'}`,
     `Partial review: ${review.partial ? 'YES' : 'NO'}`,
+    ...(review.legacy_integrity ? ['Warning (legacy_integrity) — file hashes were not verified.'] : []),
     '',
     'Diff stat:',
     review.diffStat ?? 'No diff available.',
@@ -191,9 +201,15 @@ export function formatReviewReport(review) {
     `Changed files: ${review.changedFiles?.length ?? 0}`,
   ];
   for (const file of review.changedFiles ?? []) lines.push(`  ${file.status}: ${file.path}`);
+  for (const file of review.localChanges ?? []) lines.push(`  Local change before staging: ${file.path}`);
   lines.push('', `Withheld files: ${review.withheldFiles?.length ?? 0}`);
   for (const file of review.withheldFiles ?? []) lines.push(`  ${file}`);
-  lines.push('', `Validation: ${review.validation?.blocked ? `blocked (${review.validation.reason ?? 'unknown'})` : review.validation?.passed === true ? 'passed' : 'not fully verified'}`);
+  const validation = review.validation;
+  const outcome = validation?.blocked ? `blocked (${validation.reason ?? 'unknown'})`
+    : validation?.skipped ? 'skipped by policy'
+    : validation?.passed === true ? 'passed' : validation?.passed === false ? 'failed' : 'not fully verified';
+  lines.push('', `Validation: ${outcome}`);
+  reportValidationChanges(lines, review);
   lines.push(`Acceptance criteria: ${review.acceptance?.overallStatus ?? 'not recorded'}`);
   if (review.workerReport?.present) {
     lines.push('', '# Worker Report (REPORT.md)');

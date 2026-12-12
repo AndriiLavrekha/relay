@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { mkdir, rm, copyFile, lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { mkdir, rm, copyFile, lstat, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProcess } from './process.mjs';
@@ -54,7 +55,15 @@ async function inspectActiveTreePath(repoRoot, repoPath) {
         sizeBytes: info.size,
         sha256: null,
       };
-      if (type === 'file') {
+      if (type === 'file' && info.size > 1024 * 1024) {
+        const digest = crypto.createHash('sha256');
+        entry.sizeBytes = 0;
+        for await (const chunk of createReadStream(filePath)) {
+          entry.sizeBytes += chunk.length;
+          digest.update(chunk);
+        }
+        entry.sha256 = digest.digest('hex');
+      } else if (type === 'file') {
         const buffer = await readFile(filePath);
         entry.sizeBytes = buffer.length;
         entry.sha256 = sha256Buffer(buffer);
@@ -76,9 +85,11 @@ export async function fingerprintActiveTree(repoRoot) {
     ...parseNullDelimitedPaths(untracked.stdout),
   ])].filter((repoPath) => !isBridgeMetadataPath(repoPath)).sort();
   const entries = new Map();
-  for (const repoPath of paths) {
-    const entry = await inspectActiveTreePath(repoRoot, repoPath);
-    if (entry) entries.set(entry.path, entry);
+  // Limit concurrent reads and apply each batch in path order, even when I/O completes out of order.
+  const batchSize = 16;
+  for (let i = 0; i < paths.length; i += batchSize) {
+    const batch = await Promise.all(paths.slice(i, i + batchSize).map((file) => inspectActiveTreePath(repoRoot, file)));
+    for (const entry of batch) if (entry) entries.set(entry.path, entry);
   }
   const files = [...entries.values()].sort((a, b) => {
     if (a.path < b.path) return -1;
@@ -323,21 +334,33 @@ export async function createIsolatedStaging(repoRoot, taskId, { selectedPaths = 
   }
 }
 
+export async function assertOwnedStaging(repoRoot, stagingRoot) {
+  const root = await assertOutsideRepository(repoRoot, stagingRoot);
+  const ownership = await loadIsolatedStagingOwnership(repoRoot, root);
+  const parent = ownership?.stagingParent ? await assertOutsideRepository(repoRoot, ownership.stagingParent) : null;
+  if (!ownership || ownership.repoRoot !== await realpath(repoRoot)
+    || ownership.stagingRoot !== root || path.dirname(root) !== parent) {
+    throw unsafeStagingLocation(`Staging worktree is not registered within the trusted ownership boundary: ${root}`);
+  }
+  return ownership;
+}
+
+export async function stagingChanges(root) {
+  const { stdout } = await runProcess('git', ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignored=matching'], { cwd: root });
+  const changes = [];
+  for (const record of parseNullDelimitedPaths(stdout)) {
+    const status = record.slice(0, 2);
+    const relative = record.slice(3);
+    const entry = await inspectActiveTreePath(root, relative.replace(/\/$/, ''));
+    changes.push({ path: relative, status, type: entry?.type ?? 'missing', sha256: entry?.sha256 ?? null });
+  }
+  return changes.sort((a, b) => a.path.localeCompare(b.path));
+}
+
 export async function cleanupIsolatedStaging({ repoRoot, stagingRoot }) {
   try {
-    const validatedStagingRoot = await assertOutsideRepository(repoRoot, stagingRoot);
-    const ownership = await loadIsolatedStagingOwnership(repoRoot, validatedStagingRoot);
-    const validatedStagingParent = ownership?.stagingParent
-      ? await assertOutsideRepository(repoRoot, ownership.stagingParent)
-      : null;
-    const canonicalRepoRoot = await realpath(repoRoot);
-    if (!ownership
-      || ownership.repoRoot !== canonicalRepoRoot
-      || ownership.stagingRoot !== validatedStagingRoot
-      || path.dirname(validatedStagingRoot) !== validatedStagingParent) {
-      throw unsafeStagingLocation(`Staging worktree is not registered within the trusted ownership boundary: ${validatedStagingRoot}`);
-    }
-    await removeIsolatedStagingWorktree(repoRoot, validatedStagingRoot);
+    const ownership = await assertOwnedStaging(repoRoot, stagingRoot);
+    await removeIsolatedStagingWorktree(repoRoot, ownership.stagingRoot);
     await removeIsolatedStagingOwnership(ownership.ownershipPath);
     return { removed: true, errors: [] };
   } catch (error) {
@@ -348,10 +371,9 @@ export async function cleanupIsolatedStaging({ repoRoot, stagingRoot }) {
 export async function applyStagedFile(stagingRoot, file) {
   const target = path.join(stagingRoot, ...file.path.split('/'));
   if (file.operation === 'delete') {
-    await rm(target, { force: true, recursive: true });
+    await rm(target, { force: true });
     return;
   }
   await mkdir(path.dirname(target), { recursive: true });
-  await rm(target, { force: true, recursive: true });
-  await import('node:fs/promises').then(({ writeFile }) => writeFile(target, file.content, 'utf8'));
+  await writeFile(target, file.content);
 }

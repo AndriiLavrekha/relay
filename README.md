@@ -312,14 +312,21 @@ relay export --delegation delegation.json --repo . --source-agent gemini --max-t
 relay inspect-task <task.md>
 relay inspect-result <result.zip>
 relay import <result.zip|reply.md> --repo . --brief
+relay task show <task-id> --repo .
 relay review <import-id> --repo . --brief
 relay follow-up <import-id> --repo .
 relay integrate <import-id> --repo . --mode branch --branch <name> --confirm
+relay recover <import-id> --repo . --confirm
+relay cleanup --repo .
+relay cleanup <import-id> --repo . --confirm
 relay validate --dir <staging-or-project-dir>
+relay validate --dir . --validation-policy prompt --confirm-validation
 relay status --repo .
 relay metrics --repo .
 relay metrics note <task-id> --claude-estimate <usd>
 ```
+
+`validate` reads settings from the specified directory and exits with code 1 if any check fails. Check the JSON `passed` field before integration. A value of `null` means no checks ran. See the [user guide](docs/user-guide.md#run-local-checks) for review and recovery steps.
 
 ### Repo-local defaults (`.relay/config.json`)
 
@@ -345,6 +352,9 @@ The tool cannot know what Claude would have spent doing the task itself. Record 
 | Resource | Description |
 | --- | --- |
 | [`docs/user-guide.md`](docs/user-guide.md) | Complete end-to-end user guide, file-role patterns, troubleshooting & FAQ |
+| [CLI reference](docs/cli.md) | Commands, JSON fields, exit codes, recovery and cleanup |
+| [Workspace checks and criteria](docs/workspace-and-criteria.md) | Linked dependency caveats and explicit check names |
+| [Performance results](docs/performance-results.md) | Local timings, reference checks and measurement limits |
 | [`docs/architecture.md`](docs/architecture.md) | System architecture, lifecycle state machine, and component boundaries |
 | [`docs/marketplace-publishing.md`](docs/marketplace-publishing.md) | Maintainer checklist for publishing to npm, Claude, Codex, Gemini, and Antigravity |
 | [`protocol/TASK-CAPSULE-v1.md`](protocol/TASK-CAPSULE-v1.md) | Task Capsule v1 (schema 1.1) specification |

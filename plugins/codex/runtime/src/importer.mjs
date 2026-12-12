@@ -3,11 +3,11 @@ import { mkdir, readFile, writeFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { findGitRoot, getGitState } from './repository.mjs';
-import { loadStoredTask, atbRoot, persistImportReport } from './storage.mjs';
+import { ensureLocalStorageIgnored, loadStoredTask, atbRoot, persistImportReport } from './storage.mjs';
 import { inspectResultCapsule } from './result-capsule.mjs';
-import { sha256Buffer } from './hash.mjs';
+import { sha256Buffer, sha256Text } from './hash.mjs';
 import { classifyDrift } from './drift.mjs';
-import { createIsolatedStaging, cleanupIsolatedStaging, applyStagedFile, fingerprintActiveTree, isSafeStagingPath } from './staging.mjs';
+import { createIsolatedStaging, cleanupIsolatedStaging, applyStagedFile, fingerprintActiveTree, isSafeStagingPath, stagingChanges } from './staging.mjs';
 import { AtbError } from './errors.mjs';
 import { captureValidationSnapshot, linkDependencyDirectories, runValidation, unlinkDependencyDirectories, validationConfigChanged } from './validation.mjs';
 import { detectElision, eolStyle, normalizeEol } from './elision.mjs';
@@ -112,6 +112,7 @@ export async function importResult({
   const root = repoRoot ? await findGitRoot(repoRoot) : await findGitRoot(process.cwd());
   const projectConfig = await loadProjectConfig(root);
   const resolvedValidationPolicy = resolveValidationPolicy(validationPolicy, projectConfig);
+  await ensureLocalStorageIgnored(root);
   const resolvedValidationTimeoutMs = validationTimeoutMs ?? projectConfig.validationTimeoutMs ?? 120_000;
   const importId = `import_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
   let report = rejectedReport(importId);
@@ -194,6 +195,7 @@ export async function importResult({
       lifecycle: 'inspected',
       lifecycleHistory: ['inspected'],
       resultStatus: result.manifest.status ?? 'legacy',
+      legacy_integrity: result.manifest.legacy_integrity,
       sourceAgent: task.manifest.source_agent,
       sourceBaseCommit: taskBase,
       currentHead: currentGit.head,
@@ -226,6 +228,10 @@ export async function importResult({
       });
       report.stagingRoot = staging.stagingRoot;
       report.excludedPaths = staging.excludedWorkingTreePaths;
+      // Use the source checkout's status so checkout-specific EOL conversion is not a local edit.
+      report.localChanges = staging.git.status.split('\0').filter(Boolean)
+        .map((record) => ({ path: record.slice(3), status: record.slice(0, 2) }))
+        .filter((file) => baseline.has(file.path));
       throwIfAborted(signal);
       await mkdir(candidateRoot, { recursive: true });
       for (let i = 0; i < incoming.length; i++) {
@@ -238,6 +244,7 @@ export async function importResult({
         }
         if (STAGEABLE_STATUSES.has(status)) {
           await applyStagedFile(report.stagingRoot, file);
+          if (file.operation !== 'delete') fileReports[i].stagedSha256 = sha256Text(file.content);
           report.stagedFiles.push(file.path);
           fileReports[i].appliedToStaging = true;
         } else {
@@ -252,6 +259,7 @@ export async function importResult({
       }
       report.conflicts = fileReports.filter((file) => !file.appliedToStaging).map((file) => ({ path: file.path, status: file.status }));
       setLifecycle(report, 'staged');
+      const beforeValidation = await stagingChanges(staging.stagingRoot);
       throwIfAborted(signal);
       const configChange = await validationConfigChanged(report.stagingRoot, validationSnapshot);
       if (configChange.changed) {
@@ -281,11 +289,32 @@ export async function importResult({
         }).finally(() => unlinkDependencyDirectories(dependencyLinks));
         report.validation.blocked = false;
         report.validation.dependencyLinks = dependencyLinks.map((link) => link.path);
+        const workspaceLinks = dependencyLinks.flatMap((link) => link.workspaceLinks);
+        if (workspaceLinks.length) {
+          report.validation.workspaceLinks = workspaceLinks;
+          report.validation.reason = 'WORKSPACE_LINKS_ACTIVE';
+          if (report.validation.passed) report.validation.passed = null;
+        }
         const skipped = report.validation.results.find((entry) => entry.status === 'SKIPPED');
         if (skipped) throw new AtbError('VALIDATION_PROCESS_FAILED', `Validation command could not start: ${skipped.name}`);
       }
       throwIfAborted(signal);
-      report.validation.partial = report.conflicts.length > 0;
+      const afterValidation = await stagingChanges(staging.stagingRoot);
+      const before = new Map(beforeValidation.map((file) => [file.path, file]));
+      const after = new Map(afterValidation.map((file) => [file.path, file]));
+      report.validationChanges = [];
+      for (const path of new Set([...before.keys(), ...after.keys()])) {
+        if (!isDeepStrictEqual(before.get(path), after.get(path))) {
+          report.validationChanges.push({ path, before: before.get(path) ?? null, after: after.get(path) ?? null });
+        }
+      }
+      report.stagingDigest = sha256Text(JSON.stringify(afterValidation));
+      const rewritten = report.validationChanges.some((file) => report.stagedFiles.includes(file.path));
+      if (rewritten) {
+        report.validation.reason = 'VALIDATION_MODIFIED_PROPOSAL';
+        if (report.validation.passed) report.validation.passed = null;
+      }
+      report.validation.partial = rewritten || report.conflicts.length > 0 || Boolean(report.validation.workspaceLinks?.length);
       setLifecycle(report, 'reviewed');
       report.stagingRetained = true;
     } catch (error) {

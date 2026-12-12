@@ -1,8 +1,7 @@
-import crypto from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { AtbError } from './errors.mjs';
-import { assertSafeStorageRoot, atbRoot, LEGACY_STORAGE_DIR, STORAGE_DIR, safeExistingStorageDir } from './storage.mjs';
+import { assertSafeStorageRoot, atbRoot, LEGACY_STORAGE_DIR, STORAGE_DIR, safeExistingStorageDir, writeAtomicJson } from './storage.mjs';
 
 export const LIFECYCLE_STATES = Object.freeze([
   'exported', 'result-received', 'inspected', 'staged', 'reviewed', 'integrated',
@@ -21,8 +20,10 @@ const TRANSITIONS = new Map([
   ['interrupted', new Set()],
 ]);
 
+const LIFECYCLE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
 function validateId(value, name) {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)) throw new AtbError('UNSAFE_LIFECYCLE_ID', `Invalid lifecycle ${name}`);
+  if (typeof value !== 'string' || !LIFECYCLE_ID.test(value)) throw new AtbError('UNSAFE_LIFECYCLE_ID', `Invalid lifecycle ${name}`);
   return value;
 }
 
@@ -53,15 +54,30 @@ export async function writeLifecycle(repoRoot, record) {
   const target = lifecyclePath(repoRoot, record.taskId, record.importId);
   await assertSafeStorageRoot(repoRoot);
   await mkdir(path.dirname(target), { recursive: true });
-  const temporary = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  await writeFile(temporary, JSON.stringify(record, null, 2), { encoding: 'utf8', flag: 'wx' });
-  try {
-    await rename(temporary, target);
-  } catch (error) {
-    await rm(temporary, { force: true });
-    throw error;
-  }
+  await writeAtomicJson(target, record);
   return target;
+}
+
+export async function loadTaskHistory(repoRoot, taskId) {
+  const task = await loadLifecycle(repoRoot, taskId);
+  const ids = new Set();
+  for (const dir of [STORAGE_DIR, LEGACY_STORAGE_DIR]) {
+    const root = await safeExistingStorageDir(repoRoot, dir);
+    if (!root) continue;
+    try {
+      const entries = await readdir(path.join(root, 'tasks', taskId, 'imports'), { withFileTypes: true });
+      for (const entry of entries) if (entry.isDirectory() && LIFECYCLE_ID.test(entry.name)) ids.add(entry.name);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  const imports = [];
+  for (const id of ids) {
+    const record = await loadLifecycle(repoRoot, taskId, id);
+    if (record) imports.push(record);
+  }
+  imports.sort((a, b) => (a.events?.[0]?.at ?? '').localeCompare(b.events?.[0]?.at ?? '') || a.importId.localeCompare(b.importId));
+  return { task, imports, latest: imports.at(-1) ?? task };
 }
 
 export async function loadLifecycle(repoRoot, taskId, importId) {

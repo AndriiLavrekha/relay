@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -7,71 +8,132 @@ import { importResult } from '../src/importer.mjs';
 import { parseTaskCapsule } from '../src/task-capsule.mjs';
 import { inspectResultCapsule } from '../src/result-capsule.mjs';
 import { findGitRoot } from '../src/repository.mjs';
-import { findImportArtifacts, listStoredTasks, loadStoredTask } from '../src/storage.mjs';
-import { discoverValidationCommands, runValidation } from '../src/validation.mjs';
+import { findImportArtifacts, listStoredTasks, loadStoredTask, withImportLock } from '../src/storage.mjs';
+import { resolveValidationCommands, runValidation } from '../src/validation.mjs';
+import { loadProjectConfig, resolveValidationPolicy } from '../src/config.mjs';
 import { formatImportReport, formatReviewReport } from '../src/reporting.mjs';
 import { AtbError } from '../src/errors.mjs';
 import { createFollowUpCapsule, formatTaskSummary } from '../src/handoff.mjs';
 import { briefReview } from '../src/review.mjs';
-import { loadLifecycle, writeLifecycle } from '../src/lifecycle.mjs';
-import { integrateImport } from '../src/integration.mjs';
+import { loadLifecycle, loadTaskHistory, writeLifecycle } from '../src/lifecycle.mjs';
+import { integrateImport, recoverImport } from '../src/integration.mjs';
+import { cleanupImports } from '../src/cleanup.mjs';
 import { buildReport, collectMetrics, formatMetrics, projectTranscripts, recordNote } from '../src/metrics.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(await readFile(path.join(here, '..', 'package.json'), 'utf8'));
 
-function parseArgs(args) {
-  const parsed = { _: [] };
-  for (let i = 0; i < args.length; i++) {
-    const value = args[i];
-    if (!value.startsWith('--')) parsed._.push(value);
-    else {
-      const key = value.slice(2);
-      const next = args[i + 1];
-      if (!next || next.startsWith('--')) parsed[key] = true;
-      else { parsed[key] = next; i++; }
-    }
-  }
-  return parsed;
-}
+const VALUES = {
+  repo: 'dir', delegation: 'file', out: 'file', 'source-agent': 'name', 'max-tokens': 'n', privacy: 'mode',
+  'validation-policy': 'safe|prompt|skip', mode: 'branch|in-place', branch: 'name', dir: 'dir',
+  'claude-estimate': 'usd', transcript: 'file',
+};
+const COMMANDS = {
+  help: {},
+  export: { required: ['delegation'], options: ['repo', 'out', 'source-agent', 'max-tokens', 'privacy', 'confirm-privacy', 'json'] },
+  import: { operand: 'result.zip|reply.md', options: ['repo', 'json', 'brief', 'validation-policy', 'confirm-validation', 'allow-elision'] },
+  'task show': { operand: 'task-id', options: ['repo', 'json'] },
+  review: { operand: 'import-id', options: ['repo', 'json', 'brief'] },
+  'follow-up': { operand: 'import-id', options: ['repo', 'json', 'confirm-privacy'] },
+  integrate: { operand: 'import-id', required: ['confirm'], options: ['mode', 'branch', 'repo', 'json'] },
+  recover: { operand: 'import-id', required: ['confirm'], options: ['repo', 'json'] },
+  cleanup: { operand: 'import-id', optional: true, options: ['confirm', 'repo', 'json'] },
+  'inspect-task': { operand: 'task.md', options: ['json'] },
+  'inspect-result': { operand: 'result.zip', options: ['json'] },
+  validate: { options: ['dir', 'validation-policy', 'confirm-validation', 'json'] },
+  status: { options: ['repo', 'json'] },
+  metrics: { options: ['json', 'no-scan', 'repo', 'from-hook'] },
+  'metrics note': { operand: 'task-id', required: ['claude-estimate'], options: ['repo', 'json'] },
+  'metrics collect': { options: ['transcript', 'repo', 'json'] },
+  version: {},
+};
 
-function stringOpt(args, name) {
-  const value = args[name];
-  if (value === true) throw new AtbError('MISSING_ARGUMENT', `--${name} requires a value`);
-  return value;
+function optionUsage(name) {
+  return VALUES[name] ? `--${name} <${VALUES[name]}>` : `--${name}`;
 }
 
 function help() {
-  console.log(`Relay ${pkg.version}\n\nUsage:\n  relay export --delegation <file> [--repo <dir>] [--out <file>] [--source-agent <name>] [--max-tokens <n>] [--privacy <mode>] [--confirm-privacy]\n  relay import <result.zip|reply.md> [--repo <dir>] [--json|--brief] [--validation-policy <safe|prompt|skip>] [--confirm-validation] [--allow-elision]\n  relay task show <task-id> [--repo <dir>] [--json]\n  relay review <import-id> [--repo <dir>] [--json|--brief]\n  relay follow-up <import-id> [--repo <dir>] [--json] [--confirm-privacy]\n  relay integrate <import-id> [--mode branch --branch <name> | --mode in-place] [--repo <dir>] --confirm\n  relay inspect-task <task.md>\n  relay inspect-result <result.zip>\n  relay validate [--dir <dir>]\n  relay status [--repo <dir>]\n  relay metrics [--json] [--no-scan] [--repo <dir>]   (Claude token cost per delegated task, from Claude Code transcripts)\n  relay metrics note <task-id> --claude-estimate <usd> [--repo <dir>]\n  relay metrics collect [--transcript <file>] [--repo <dir>]\n  relay version\n\nOptional repo-local defaults live in .relay/config.json (with read fallback to .agent-task-bridge/config.json): maxTokens, validationPolicy (safe, prompt, or skip), extraHostOwnedSteps, validationCommands ([{ name, command, args }], replaces auto-discovery), validationTimeoutMs, and metricsRates. That directory is git-excluded. A CLI flag overrides the file. An explicit delegation host_owned_steps field, including [], overrides extraHostOwnedSteps. Privacy blocking and archive safety limits are not configurable.`);
+  const usage = Object.entries(COMMANDS).map(([command, { operand, optional, required = [], options = [] }]) => {
+    const parts = [`  relay ${command}`];
+    if (operand) parts.push(optional ? `[<${operand}>]` : `<${operand}>`);
+    parts.push(...required.map(optionUsage), ...options.map((name) => `[${optionUsage(name)}]`));
+    return parts.join(' ');
+  });
+  console.log(`Relay ${pkg.version}
+
+Usage:
+${usage.join('\n')}
+
+Choose either --json or --brief. Branch integration requires --branch <name>. Use --mode in-place to write locally. Preview cleanup before passing an import ID and --confirm.
+Metrics report Claude token cost per delegated task. The plugin uses metrics --from-hook alone.
+
+Optional repo-local defaults live in .relay/config.json with read fallback to .agent-task-bridge/config.json. Supported settings include maxTokens, validationPolicy, extraHostOwnedSteps, validationCommands, validationTimeoutMs, and metricsRates. CLI flags override defaults. An explicit host_owned_steps list replaces extraHostOwnedSteps. See docs/cli.md for output fields and exit codes.`);
+}
+
+function parseCommand(command, args) {
+  const options = {};
+  for (const { required = [], options: allowed = [] } of Object.values(COMMANDS)) {
+    for (const name of [...required, ...allowed]) options[name] = { type: VALUES[name] ? 'string' : 'boolean' };
+  }
+  let parsed;
+  try {
+    parsed = parseArgs({ args, options, allowPositionals: true, tokens: true });
+  } catch (error) {
+    if (error.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') throw new AtbError('UNKNOWN_OPTION', error.message);
+    if (error.code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE') {
+      const flagValue = args.some((arg) => arg.includes('=') && options[arg.slice(2, arg.indexOf('='))]?.type === 'boolean');
+      throw new AtbError(flagValue ? 'INVALID_ARGUMENT' : 'MISSING_ARGUMENT', error.message);
+    }
+    throw error;
+  }
+  const { positionals, values, tokens } = parsed;
+  if (command === 'task' || (command === 'metrics' && positionals.length)) command += ` ${positionals.shift() ?? ''}`;
+  if (!Object.hasOwn(COMMANDS, command)) throw new AtbError('UNKNOWN_COMMAND', `Unknown command: ${command.trim()}`);
+  const { operand, optional, required = [], options: allowed = [] } = COMMANDS[command];
+  const seen = new Set();
+  for (const { kind, name, value } of tokens) {
+    if (kind !== 'option') continue;
+    if (!allowed.includes(name) && !required.includes(name)) throw new AtbError('UNKNOWN_OPTION', `Unsupported option for ${command}: --${name}`);
+    if (seen.has(name)) throw new AtbError('INVALID_ARGUMENT', `Repeated option: --${name}`);
+    if (typeof value === 'string' && !value.trim()) throw new AtbError('MISSING_ARGUMENT', `--${name} requires a value`);
+    seen.add(name);
+  }
+  if (positionals.length > (operand ? 1 : 0)) throw new AtbError('INVALID_ARGUMENT', `Too many arguments for ${command}`);
+  if (operand && (!optional || values.confirm) && !positionals[0]?.trim()) throw new AtbError('MISSING_ARGUMENT', `${command} requires <${operand}>`);
+  for (const key of required) {
+    if (values[key] === undefined) throw new AtbError(key === 'confirm' ? 'INTEGRATION_CONFIRMATION_REQUIRED' : 'MISSING_ARGUMENT', `${command} requires ${optionUsage(key)}`);
+  }
+  if (values.json && values.brief) throw new AtbError('INVALID_ARGUMENT', 'Choose either --json or --brief');
+  if (values['from-hook'] && seen.size > 1) throw new AtbError('INVALID_ARGUMENT', 'Use --from-hook alone');
+  if (values.mode === 'in-place' && values.branch) throw new AtbError('INVALID_ARGUMENT', 'Use --branch only in branch mode');
+  if (command === 'integrate' && (values.mode ?? 'branch') === 'branch' && !values.branch) throw new AtbError('MISSING_ARGUMENT', 'Branch mode requires --branch <name>');
+  return { command, args: values, operand: positionals[0] };
 }
 
 async function main() {
-  const [command, ...rest] = process.argv.slice(2);
-  if (!command || ['help', '--help', '-h'].includes(command)) return help();
-  if (['version', '--version', '-v'].includes(command)) return console.log(pkg.version);
-  const args = parseArgs(rest);
+  const [name, ...rest] = process.argv.slice(2);
+  const alias = !name || ['--help', '-h'].includes(name) ? 'help' : ['--version', '-v'].includes(name) ? 'version' : name;
+  const { command, args, operand } = parseCommand(alias, rest);
+  if (command === 'help') return help();
+  if (command === 'version') return console.log(pkg.version);
   if (command === 'export') {
-    const delegation = stringOpt(args, 'delegation');
-    if (!delegation) throw new AtbError('MISSING_ARGUMENT', '--delegation is required');
     const result = await exportTask({
-      repoRoot: stringOpt(args, 'repo'),
-      delegationPath: delegation,
-      outPath: stringOpt(args, 'out'),
-      sourceAgent: stringOpt(args, 'source-agent') ?? 'unknown',
+      repoRoot: args.repo,
+      delegationPath: args.delegation,
+      outPath: args.out,
+      sourceAgent: args['source-agent'] ?? 'unknown',
       maxTokens: args['max-tokens'],
-      privacyPolicy: stringOpt(args, 'privacy') ?? 'default',
+      privacyPolicy: args.privacy ?? 'default',
       privacyConfirmed: args['confirm-privacy'] === true,
     });
     console.log(JSON.stringify(result, null, 2));
     return;
   }
   if (command === 'import') {
-    const file = args._[0];
-    if (!file) throw new AtbError('MISSING_ARGUMENT', 'import requires a Result Capsule ZIP path');
     const report = await importResult({
-      repoRoot: stringOpt(args, 'repo'),
-      resultPath: file,
-      validationPolicy: stringOpt(args, 'validation-policy'),
+      repoRoot: args.repo,
+      resultPath: operand,
+      validationPolicy: args['validation-policy'],
       validationConfirmed: args['confirm-validation'] === true,
       allowElision: args['allow-elision'] === true,
     });
@@ -84,79 +146,94 @@ async function main() {
     return;
   }
   if (command === 'inspect-task') {
-    const file = args._[0];
-    if (!file) throw new AtbError('MISSING_ARGUMENT', 'inspect-task requires a capsule path');
-    const parsed = parseTaskCapsule(await readFile(path.resolve(file), 'utf8'));
+    const parsed = parseTaskCapsule(await readFile(path.resolve(operand), 'utf8'));
     console.log(JSON.stringify({ manifest: parsed.manifest, delegation: parsed.delegation, files: parsed.files.map(({ content, ...meta }) => meta) }, null, 2));
     return;
   }
   if (command === 'inspect-result') {
-    const file = args._[0];
-    if (!file) throw new AtbError('MISSING_ARGUMENT', 'inspect-result requires a Result Capsule ZIP path');
-    const parsed = await inspectResultCapsule(path.resolve(file));
+    const parsed = await inspectResultCapsule(path.resolve(operand));
     console.log(JSON.stringify({ manifest: parsed.manifest, report: parsed.report, files: parsed.files.map(({ content, ...meta }) => meta) }, null, 2));
     return;
   }
   if (command === 'validate') {
-    const dir = path.resolve(stringOpt(args, 'dir') ?? process.cwd());
-    const commands = await discoverValidationCommands(dir);
-    console.log(JSON.stringify(await runValidation(dir, commands), null, 2));
+    const dir = path.resolve(args.dir ?? process.cwd());
+    const config = await loadProjectConfig(dir);
+    const policy = resolveValidationPolicy(args['validation-policy'], config);
+    const commands = await resolveValidationCommands(dir, config);
+    const result = await runValidation(dir, commands, {
+      policy,
+      confirmed: args['confirm-validation'] === true,
+      timeoutMs: config.validationTimeoutMs ?? undefined,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.passed === false) process.exitCode = 1;
     return;
   }
   if (command === 'status') {
-    const root = await findGitRoot(stringOpt(args, 'repo') ?? process.cwd());
+    const root = await findGitRoot(args.repo ?? process.cwd());
     console.log(JSON.stringify(await listStoredTasks(root), null, 2));
     return;
   }
-  if (command === 'task' && args._[0] === 'show') {
-    const taskId = args._[1];
-    if (!taskId) throw new AtbError('MISSING_ARGUMENT', 'task show requires a task ID');
-    const root = await findGitRoot(stringOpt(args, 'repo') ?? process.cwd());
+  if (command === 'task show') {
+    const taskId = operand;
+    const root = await findGitRoot(args.repo ?? process.cwd());
     const task = await loadStoredTask(root, taskId);
-    const lifecycle = await loadLifecycle(root, taskId);
+    const { latest: lifecycle } = await loadTaskHistory(root, taskId);
     const summary = formatTaskSummary({ manifest: task.manifest, delegation: task.delegation, lifecycle: lifecycle?.state ?? 'exported', contextSummary: task.manifest.context });
     console.log(JSON.stringify(summary, null, 2));
     return;
   }
   if (command === 'review') {
-    const importId = args._[0];
-    if (!importId) throw new AtbError('MISSING_ARGUMENT', 'review requires an import ID');
-    const root = await findGitRoot(stringOpt(args, 'repo') ?? process.cwd());
+    const importId = operand;
+    const root = await findGitRoot(args.repo ?? process.cwd());
     const artifacts = await findImportArtifacts(root, importId);
     if (!artifacts?.review) throw new AtbError('IMPORT_NOT_FOUND', `Review not found for import: ${importId}`);
-    if (args.brief) console.log(JSON.stringify(briefReview(artifacts.review, artifacts.report), null, 2));
-    else console.log(args.json ? JSON.stringify(artifacts.review, null, 2) : formatReviewReport(artifacts.review));
+    const review = artifacts.review;
+    if (artifacts.lifecycle) review.lifecycle = artifacts.lifecycle.state;
+    if (args.brief) console.log(JSON.stringify(briefReview(review, artifacts.report), null, 2));
+    else console.log(args.json ? JSON.stringify(review, null, 2) : formatReviewReport(review));
     return;
   }
   if (command === 'follow-up') {
-    const importId = args._[0];
-    if (!importId) throw new AtbError('MISSING_ARGUMENT', 'follow-up requires an import ID');
-    const root = await findGitRoot(stringOpt(args, 'repo') ?? process.cwd());
-    const artifacts = await findImportArtifacts(root, importId);
-    if (!artifacts?.review) throw new AtbError('IMPORT_NOT_FOUND', `Review not found for import: ${importId}`);
-    const result = await createFollowUpCapsule({ repoRoot: root, importId, review: artifacts.review, privacyConfirmed: args['confirm-privacy'] === true });
-    if (artifacts.lifecycle) {
-      await writeLifecycle(root, { ...artifacts.lifecycle, events: [...(artifacts.lifecycle.events ?? []), { state: artifacts.lifecycle.state, at: new Date().toISOString(), continuationOf: result.taskId }] });
-    }
-    console.log(JSON.stringify(result, null, 2));
-    return;
-  }
-  if (command === 'integrate') {
-    const importId = args._[0];
-    if (!importId) throw new AtbError('MISSING_ARGUMENT', 'integrate requires an import ID');
-    const root = await findGitRoot(stringOpt(args, 'repo') ?? process.cwd());
-    const result = await integrateImport({
-      repoRoot: root,
-      importId,
-      mode: stringOpt(args, 'mode') ?? 'branch',
-      branchName: stringOpt(args, 'branch'),
-      confirmed: args.confirm === true,
+    const root = await findGitRoot(args.repo ?? process.cwd());
+    const result = await withImportLock(root, operand, async (artifacts) => {
+      if (!artifacts.review) throw new AtbError('IMPORT_NOT_FOUND', `Review not found for import: ${operand}`);
+      const lifecycle = await loadLifecycle(root, artifacts.taskId, operand);
+      const exported = await createFollowUpCapsule({ repoRoot: root, importId: operand, review: artifacts.review, privacyConfirmed: args['confirm-privacy'] === true });
+      if (lifecycle) {
+        const event = { state: lifecycle.state, at: new Date().toISOString(), continuationOf: exported.taskId };
+        await writeLifecycle(root, { ...lifecycle, events: [...(lifecycle.events ?? []), event] });
+      }
+      return exported;
     });
     console.log(JSON.stringify(result, null, 2));
     return;
   }
-  if (command === 'metrics') {
-    const sub = args._[0];
+  if (command === 'cleanup') {
+    const repoRoot = await findGitRoot(args.repo ?? process.cwd());
+    const rows = await cleanupImports({ repoRoot, importId: operand, confirmed: args.confirm === true });
+    console.log(JSON.stringify(rows, null, 2));
+    return;
+  }
+  if (command === 'recover') {
+    const repoRoot = await findGitRoot(args.repo ?? process.cwd());
+    console.log(JSON.stringify(await recoverImport({ repoRoot, importId: operand, confirmed: args.confirm === true }), null, 2));
+    return;
+  }
+  if (command === 'integrate') {
+    const root = await findGitRoot(args.repo ?? process.cwd());
+    const result = await integrateImport({
+      repoRoot: root,
+      importId: operand,
+      mode: args.mode ?? 'branch',
+      branchName: args.branch,
+      confirmed: args.confirm === true,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.commitError) process.exitCode = 1;
+    return;
+  }
+  if (command === 'metrics' || command === 'metrics collect' || command === 'metrics note') {
     if (args['from-hook']) { // Claude Code Stop hook: stdin is {transcript_path, cwd}. Must never fail or slow the session.
       try {
         let input = ''; for await (const chunk of process.stdin) input += chunk;
@@ -165,22 +242,19 @@ async function main() {
       } catch { /* metrics are best-effort */ }
       return;
     }
-    const root = await findGitRoot(stringOpt(args, 'repo') ?? process.cwd());
-    if (sub === 'collect') {
-      const transcript = stringOpt(args, 'transcript');
+    const root = await findGitRoot(args.repo ?? process.cwd());
+    if (command === 'metrics collect') {
+      const transcript = args.transcript;
       const files = transcript ? [transcript] : await projectTranscripts(root);
       console.log(JSON.stringify(await collectMetrics(root, files), null, 2));
       return;
     }
-    if (sub === 'note') {
-      if (!args._[1]) throw new AtbError('MISSING_ARGUMENT', 'metrics note <task-id> --claude-estimate <usd>');
-      const estimate = stringOpt(args, 'claude-estimate');
-      if (estimate === undefined) throw new AtbError('MISSING_ARGUMENT', '--claude-estimate <usd> is required');
-      await recordNote(root, args._[1], Number(estimate));
-      console.log(JSON.stringify({ taskId: args._[1], claudeEstimateUsd: Number(estimate) }, null, 2));
+    if (command === 'metrics note') {
+      const estimate = args['claude-estimate'];
+      await recordNote(root, operand, Number(estimate));
+      console.log(JSON.stringify({ taskId: operand, claudeEstimateUsd: Number(estimate) }, null, 2));
       return;
     }
-    if (sub) throw new AtbError('UNKNOWN_COMMAND', `Unknown metrics command: ${sub}`);
     if (!args['no-scan']) await collectMetrics(root, await projectTranscripts(root));
     const report = await buildReport(root);
     console.log(args.json ? JSON.stringify(report, null, 2) : formatMetrics(report));
@@ -190,7 +264,7 @@ async function main() {
 }
 
 main().catch((error) => {
-  const payload = error instanceof AtbError ? { error: error.code, message: error.message, details: error.details } : { error: 'UNEXPECTED', message: error?.stack ?? String(error) };
+  const payload = error instanceof AtbError ? { error: error.code, message: error.message, details: error.details } : { error: error?.code ?? 'UNEXPECTED', message: error?.message ?? String(error) };
   console.error(JSON.stringify(payload, null, 2));
   process.exitCode = 1;
 });

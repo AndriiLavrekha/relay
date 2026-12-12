@@ -43,6 +43,7 @@ test('createHandoffBundle writes deterministic kickoff artifacts and summary', a
   const summary = JSON.parse(await readFile(path.join(result.directory, 'summary.json'), 'utf8'));
   assert.equal(summary.taskId, 'atb_handoff');
   assert.equal(summary.context.estimated_tokens, 1200);
+  assert.doesNotMatch(summary.nextAction, /upload kickoff/i);
 });
 
 test('formatKickoffPrompt states the untrusted worker contract', () => {
@@ -75,7 +76,8 @@ test('createFollowUpCapsule preserves scope and records unresolved review work',
   };
   const delegation = {
     objective: 'Do original work', work_unit: 'Update source', title: 'Original task', work_type: 'code',
-    editable_scope: ['src/**'], acceptance_criteria: ['Resolve the failing behavior'], non_goals: [],
+    editable_scope: ['src/**'], acceptance_criteria: ['Resolve the failing behavior', '[host] push',
+      { id: 'retry', text: 'Retry limit', owner: 'worker', checks: ['retry-test'] }], non_goals: [],
     deliverables: ['Complete file'], current_work_state: '', architecture_context: '',
     files: { editable: ['src/a.js'], reference: [], contract: [], validation: [], configuration: [] },
   };
@@ -90,14 +92,30 @@ test('createFollowUpCapsule preserves scope and records unresolved review work',
     review: {
       task: { taskId: 'atb_original' },
       withheldFiles: ['src/b.js'],
-      acceptance: { criteria: [{ text: 'Resolve the failing behavior', status: 'unverified' }] },
+      acceptance: { criteria: [{ text: 'Resolve the failing behavior', status: 'unverified' },
+        { ...delegation.acceptance_criteria[2], status: 'unverified', workerClaim: 'done' }] },
     },
   });
   const parsed = parseTaskCapsule(await readFile(result.capsulePath, 'utf8'));
   assert.equal(parsed.manifest.continuation_of, 'import_original');
+  assert.deepEqual(parsed.delegation.acceptance_criteria, ['Resolve the failing behavior', delegation.acceptance_criteria[2]]);
+  for (const file of [result.capsulePath, result.handoff.files.kickoff]) {
+    const markdown = await readFile(file, 'utf8');
+    assert.doesNotMatch(markdown, /\[object Object\]/);
+    assert.match(markdown, /retry.*worker.*Retry limit.*retry-test/);
+  }
   assert.deepEqual(parsed.delegation.editable_scope, ['src/**']);
   assert.match(parsed.delegation.objective, /unresolved/i);
   assert.ok(parsed.delegation.files.reference.includes('src/b.js'));
   assert.equal(parsed.files.find((file) => file.path === 'src/a.js').content, 'export const a = 2;\n');
   assert.ok(parsed.files.some((file) => file.path === 'src/b.js'), 'withheld files are embedded, not only listed');
+  const retry = await createFollowUpCapsule({
+    repoRoot: root, importId: 'import_retry',
+    review: {
+      task: { taskId: 'atb_original' }, withheldFiles: ['src/b.js'],
+      acceptance: { criteria: [{ text: 'Resolve the failing behavior', status: 'verified' }, { text: '[host] push', status: 'deferred_to_host' }] },
+    },
+  });
+  const retryTask = parseTaskCapsule(await readFile(retry.capsulePath, 'utf8'));
+  assert.deepEqual(retryTask.delegation.acceptance_criteria, []);
 });

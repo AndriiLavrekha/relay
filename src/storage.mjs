@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, realpath, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { runProcess } from './process.mjs';
 import { AtbError } from './errors.mjs';
@@ -13,6 +13,63 @@ export function relayRoot(repoRoot) {
 }
 
 export const atbRoot = relayRoot;
+
+export async function writeAtomicJson(target, value) {
+  const temporary = `${target}.${crypto.randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600, flush: true });
+    await rename(temporary, target);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+export async function readOptionalJson(file) {
+  try { return JSON.parse(await readFile(file, 'utf8')); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
+async function releaseLock(directory, owner) {
+  // Only unlink our unique marker. A competing writer's directory is always nonempty.
+  if (owner) await rm(path.join(directory, owner), { force: true });
+  try { await rmdir(directory); }
+  catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
+}
+
+export async function withImportLock(repoRoot, importId, action) {
+  const artifacts = await findImportArtifacts(repoRoot, importId);
+  if (!artifacts) throw new AtbError('IMPORT_NOT_FOUND', `Import not found: ${importId}`);
+  const directory = path.join(atbRoot(repoRoot), 'tasks', artifacts.taskId, 'imports', importId);
+  await mkdir(directory, { recursive: true });
+  const lock = path.join(directory, 'writer.lock');
+  const owner = `${process.pid}-${crypto.randomUUID()}`;
+  const temporary = path.join(directory, owner);
+  await mkdir(temporary);
+  let acquired = false;
+  try {
+    await writeFile(path.join(temporary, owner), '', { flag: 'wx' });
+    // Publishing a populated directory avoids a gap between claiming and recording ownership.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { await rename(temporary, lock); acquired = true; break; }
+      catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+        const markers = await readdir(lock).catch((e) => { if (e.code !== 'ENOENT') throw e; return []; });
+        if (!markers.length) { await releaseLock(lock); continue; }
+        if (markers.length !== 1 || !/^\d+-[a-f0-9-]+$/.test(markers[0])) break;
+        try { process.kill(Number(markers[0].split('-')[0]), 0); break; }
+        catch (e) { if (e.code !== 'ESRCH') break; }
+        await releaseLock(lock, markers[0]);
+      }
+    }
+    if (!acquired) throw new AtbError('IMPORT_BUSY', `Another operation owns import ${importId}`);
+    return await action({ ...artifacts, directory, pendingPath: path.join(directory, 'integration-pending.json') });
+  } finally {
+    await releaseLock(acquired ? lock : temporary, owner);
+  }
+}
 
 export function legacyAtbRoot(repoRoot) {
   return path.join(repoRoot, LEGACY_STORAGE_DIR);
@@ -49,11 +106,13 @@ export async function ensureLocalStorageIgnored(repoRoot) {
   const value = result.stdout.trim();
   const excludePath = path.isAbsolute(value) ? value : path.resolve(repoRoot, value);
   let current = '';
-  try { current = await readFile(excludePath, 'utf8'); } catch {}
+  try { current = await readFile(excludePath, 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
   const line = `${STORAGE_DIR}/`;
   if (!current.split(/\r?\n/).includes(line)) {
     const prefix = current && !current.endsWith('\n') ? '\n' : '';
-    await writeFile(excludePath, `${current}${prefix}${line}\n`);
+    await mkdir(path.dirname(excludePath), { recursive: true });
+    await appendFile(excludePath, `${prefix}${line}\n`);
   }
   return excludePath;
 }
@@ -233,6 +292,9 @@ async function findImportInDir(repoRoot, storageDirName, importId) {
 }
 
 export async function findImportArtifacts(repoRoot, importId) {
+  if (typeof importId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(importId)) {
+    throw new AtbError('INVALID_ARGUMENT', 'Invalid import ID');
+  }
   await assertSafeStorageRoot(repoRoot, STORAGE_DIR);
   const primary = await findImportInDir(repoRoot, STORAGE_DIR, importId);
   if (primary) return primary;

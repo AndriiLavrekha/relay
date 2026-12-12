@@ -1,10 +1,11 @@
-import { appendFile, mkdir, readFile, readdir } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { loadProjectConfig } from './config.mjs';
 import { AtbError } from './errors.mjs';
-import { loadLifecycle } from './lifecycle.mjs';
-import { assertSafeStorageRoot, atbRoot, ensureLocalStorageIgnored, LEGACY_STORAGE_DIR, listStoredTasks, loadStoredTask, safeExistingStorageDir, STORAGE_DIR } from './storage.mjs';
+import { sha256Text } from './hash.mjs';
+import { loadTaskHistory } from './lifecycle.mjs';
+import { assertSafeStorageRoot, atbRoot, ensureLocalStorageIgnored, LEGACY_STORAGE_DIR, listStoredTasks, loadStoredTask, safeExistingStorageDir, STORAGE_DIR, writeAtomicJson } from './storage.mjs';
 
 // Local-only usage metrics. Counts tokens in Claude Code session transcripts that were spent while the export/import/plan skills ran,
 // attributes them to the task they handled, and keeps an append-only ledger so the numbers survive transcript pruning.
@@ -60,7 +61,7 @@ export function costOf(model, usage, rates = DEFAULT_RATES) {
 // One row per (session, skill invocation, phase). Phases: plan (plan-chatgpt), prep (export skill until the exporter runs: reading the
 // repo, bounding the task, writing the delegation), export (the exporter run and the hand-off), import (import-chatgpt through integrate).
 export function parseTranscript(text, rates = DEFAULT_RATES) {
-  const groups = new Map(); const msgs = new Map();
+  const msgs = new Map();
   let group = null; let sessionId = null;
   for (const line of text.split('\n')) {
     let e; try { e = JSON.parse(line); } catch { continue; }
@@ -81,7 +82,7 @@ export function parseTranscript(text, rates = DEFAULT_RATES) {
       if (b.type !== 'tool_use') continue;
       const skill = b.name === 'Skill' ? SKILL.exec(b.input?.skill ?? '') : null;
       const cmd = String(b.input?.command ?? '');
-      if (skill) { group = { id: e.message.id ?? e.uuid, kind: skill[1], phase: skill[1] === 'export' ? 'prep' : skill[1], taskId: null }; groups.set(group.id, group); }
+      if (skill) group = { id: e.message.id ?? e.uuid, kind: skill[1], phase: skill[1] === 'export' ? 'prep' : skill[1], taskId: null };
       else if (group?.phase === 'prep' && /\b(?:relay|agent-task-bridge)(?:\.mjs)?\b/.test(cmd) && /\bexport\b/.test(cmd)) after = 'export';
     }
     const u = e.message.usage;
@@ -144,25 +145,57 @@ async function appendLedger(repoRoot, records) {
   await appendFile(path.join(atbRoot(repoRoot), LEDGER), `${records.map((r) => JSON.stringify(r)).join('\n')}\n`);
 }
 
-// Parse transcripts and append only rows that are new or changed. Never creates .relay/ itself: a repo that never exported has nothing to measure.
+async function fileStamp(file) {
+  const info = await stat(file).catch(() => null);
+  if (!info?.isFile()) return null;
+  return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs, info.birthtimeMs].join(':');
+}
+
+// Only collect for repos with current or legacy Relay storage.
 export async function collectMetrics(repoRoot, transcriptPaths) {
   const hasPrimary = Boolean(await safeExistingStorageDir(repoRoot, STORAGE_DIR));
   const hasLegacy = Boolean(await safeExistingStorageDir(repoRoot, LEGACY_STORAGE_DIR));
   if (!hasPrimary && !hasLegacy) return { collected: 0, scanned: 0 };
   const rates = await loadRates(repoRoot);
-  const { usage } = await readLedger(repoRoot);
+  const ledger = path.join(atbRoot(repoRoot), LEDGER);
+  const index = path.join(atbRoot(repoRoot), 'metrics-scan.json');
+  const rateKey = sha256Text(JSON.stringify(rates));
+  const cached = await readJson(index);
+  const last = await fileStamp(ledger);
+  const valid = last && cached?.ledger === last && cached.rateKey === rateKey;
+  const stamps = valid && cached.files && typeof cached.files === 'object' && !Array.isArray(cached.files) ? cached.files : {};
+  let usage;
+  let changed = false;
   const fresh = []; let scanned = 0;
-  for (const file of transcriptPaths) {
+  for (const file of new Set(transcriptPaths)) {
+    const key = sha256Text(path.resolve(file));
+    const stamp = await fileStamp(file);
+    if (!stamp || stamp === stamps[key]) continue;
+    // A later tool result can attribute earlier messages. Reparse changed sessions as a unit.
     let text; try { text = await readFile(file, 'utf8'); } catch { continue; }
+    stamps[key] = stamp;
+    changed = true;
     if (!text.includes('-chatgpt')) continue;
+    usage ??= (await readLedger(repoRoot)).usage;
     scanned++;
     for (const row of parseTranscript(text, rates)) {
       const old = usage.get(row.key);
-      if (old && sameTokens(old.tokens, row.tokens) && old.taskId === row.taskId) continue;
+      if (old && sameTokens(old.tokens, row.tokens) && old.taskId === row.taskId
+        && old.startedAt === row.startedAt && old.endedAt === row.endedAt
+        && JSON.stringify(old.models) === JSON.stringify(row.models)
+        && old.costUsd === row.costUsd && old.costComplete === row.costComplete && old.messages === row.messages) continue;
+      usage.set(row.key, row);
       fresh.push({ v: 1, kind: 'usage', ...row, collectedAt: new Date().toISOString() });
     }
   }
   await appendLedger(repoRoot, fresh);
+  if (changed && (last || fresh.length)) {
+    try {
+      await writeAtomicJson(index, { rateKey, ledger: await fileStamp(ledger), files: stamps });
+    } catch {
+      // The ledger is authoritative. A failed scan cache write only requires rescanning next time.
+    }
+  }
   return { collected: fresh.length, scanned };
 }
 
@@ -196,27 +229,24 @@ export async function buildReport(repoRoot) {
     const meta = stored.get(t.taskId);
     const row = { ...t, title: meta?.title ?? null, createdAt: meta?.createdAt ?? null, lifecycle: null, integrated: false, imports: 0, validationPassed: null, capsuleTokens: null, waitMinutes: null, claudeEstimateUsd: notes.get(t.taskId)?.claudeEstimateUsd ?? null };
     if (meta) {
-      const lc = await loadLifecycle(repoRoot, t.taskId); row.lifecycle = lc?.state ?? null;
+      const { task, imports, latest } = await loadTaskHistory(repoRoot, t.taskId);
+      row.lifecycle = latest?.state ?? null;
       const legacyDir = await safeExistingStorageDir(repoRoot, LEGACY_STORAGE_DIR);
       const summary = (await readJson(path.join(atbRoot(repoRoot), 'tasks', t.taskId, 'summary.json')))
         ?? (legacyDir ? await readJson(path.join(legacyDir, 'tasks', t.taskId, 'summary.json')) : null);
       row.capsuleTokens = summary?.context?.estimated_tokens ?? null;
       const primaryImports = path.join(atbRoot(repoRoot), 'tasks', t.taskId, 'imports');
       const legacyImports = legacyDir ? path.join(legacyDir, 'tasks', t.taskId, 'imports') : null;
-      const primaryIds = await readdir(primaryImports).catch(() => []);
-      const legacyIds = legacyImports ? await readdir(legacyImports).catch(() => []) : [];
-      const ids = [...new Set([...primaryIds, ...legacyIds])];
-      row.imports = ids.length;
-      let first = null;
-      for (const id of ids) {
-        const l = await loadLifecycle(repoRoot, t.taskId, id).catch(() => null);
-        if (l?.state === 'integrated') row.integrated = true;
-        const at = l?.events?.[0]?.at; if (at && (!first || at < first)) first = at;
+      row.imports = imports.length;
+      const first = imports[0]?.events?.[0]?.at;
+      for (const { importId: id, state } of imports) {
+        if (state === 'integrated') row.integrated = true;
         const rep = (await readJson(path.join(primaryImports, id, 'report.json')))
           ?? (legacyImports ? await readJson(path.join(legacyImports, id, 'report.json')) : null);
-        if (rep?.validation && rep.validation.passed !== undefined) row.validationPassed = (row.validationPassed ?? true) && rep.validation.passed === true;
+        const passed = rep?.validation?.passed;
+        if (typeof passed === 'boolean') row.validationPassed = (row.validationPassed ?? true) && passed;
       }
-      const exportedAt = lc?.events?.[0]?.at;
+      const exportedAt = task?.events?.[0]?.at;
       if (first && exportedAt) row.waitMinutes = Math.round((Date.parse(first) - Date.parse(exportedAt)) / 60000);
     }
     row.savingPct = row.claudeEstimateUsd && row.costComplete ? Math.round((1 - row.costUsd / row.claudeEstimateUsd) * 100) : null;
@@ -244,7 +274,8 @@ export function formatMetrics({ tasks, totals }) {
   if (!tasks.length) return 'No delegation usage recorded yet. Run an export or import with the Relay skills in Claude Code, then run `metrics` again.';
   const out = [];
   for (const t of tasks) {
-    out.push(`${t.taskId}${t.title ? `  "${t.title}"` : ''}${t.lifecycle ? `  [${t.lifecycle}${t.integrated ? ', integrated' : ''}]` : ''}`);
+    const previous = t.integrated && t.lifecycle !== 'integrated' ? ', earlier import integrated' : '';
+    out.push(`${t.taskId}${t.title ? `  "${t.title}"` : ''}${t.lifecycle ? `  [${t.lifecycle}${previous}]` : ''}`);
     for (const ph of PHASES) {
       const p = t.phases[ph]; if (!p) continue;
       out.push(`  ${ph.padEnd(7)} ${usd(p.costUsd, p.costComplete).padStart(8)}   ${k(inTok(p.tokens)).padStart(7)} in (${k(p.tokens.cacheRead)} cached)  ${k(p.tokens.output).padStart(6)} out  ${p.messages} msgs`);

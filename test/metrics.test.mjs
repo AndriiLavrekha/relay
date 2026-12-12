@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { access, mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, appendFile, mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runProcess } from '../src/process.mjs';
 import { exportTask } from '../src/exporter.mjs';
-import { buildReport, collectMetrics, costOf, formatMetrics, parseTranscript, recordNote } from '../src/metrics.mjs';
+import { buildReport, collectMetrics, costOf, formatMetrics, parseTranscript, readLedger, recordNote } from '../src/metrics.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'relay.mjs');
 const MODEL = 'claude-sonnet-5-5';
@@ -127,6 +127,64 @@ test('collectMetrics writes an idempotent ledger and buildReport joins it to the
   assert.match(text, /saving \d+%/);
 });
 
+test('rescanning updates stale rates once and ignores duplicate transcript paths', async () => {
+  const root = await makeRepo();
+  const task = await exportFixture(root);
+  const transcript = path.join(root, 'session.jsonl');
+  await writeFile(transcript, exportTranscript(task.taskId));
+  await collectMetrics(root, [transcript]);
+  await writeFile(path.join(root, '.relay', 'config.json'), JSON.stringify({ metricsRates: { [MODEL]: { input: 0, output: 0 } } }));
+  assert.equal((await collectMetrics(root, [transcript, transcript])).collected, 3);
+  assert.equal((await buildReport(root)).totals.costUsd, 0);
+  assert.equal((await collectMetrics(root, [transcript])).collected, 0);
+});
+
+test('incremental collection agrees with a full scan after append, rotation, truncation and repricing', async (t) => {
+  const root = await makeRepo();
+  t.after(() => rm(root, { force: true, recursive: true, maxRetries: 3 }));
+  const task = await exportFixture(root);
+  const first = path.join(root, 'first.jsonl');
+  const second = path.join(root, 'second.jsonl');
+  const files = [first, second];
+  const baseline = exportTranscript(task.taskId);
+  await writeFile(first, baseline);
+  await writeFile(second, baseline.replaceAll('"s1"', '"s2"'));
+  const ledger = path.join(root, '.relay', 'metrics.jsonl');
+  const compare = async (scanned, rates) => {
+    const result = await collectMetrics(root, files);
+    assert.equal(result.scanned, scanned);
+    const expected = new Map();
+    for (const file of files) {
+      for (const row of parseTranscript(await readFile(file, 'utf8'), rates)) expected.set(row.key, row);
+    }
+    const { usage } = await readLedger(root);
+    for (const [key, { v, kind, collectedAt, ...record }] of usage) assert.deepEqual(record, expected.get(key));
+    assert.equal(usage.size, expected.size);
+  };
+  await compare(2);
+  const original = await readFile(ledger, 'utf8');
+  await compare(0);
+  assert.equal(await readFile(ledger, 'utf8'), original);
+  await appendFile(first, jsonl([assistant('m7', [{ type: 'text', text: 'extra' }], { read: 10, out: 99 })]));
+  await compare(1);
+  await writeFile(first, baseline);
+  await compare(1);
+  await rename(first, first + '.old');
+  await writeFile(first, baseline.replace('"output_tokens":60', '"output_tokens":90'));
+  await compare(1);
+  await writeFile(first, (await readFile(first, 'utf8')).replaceAll('2026-01-01', '2026-02-01'));
+  await compare(1);
+  const rates = { [MODEL]: { input: 5, output: 9 } };
+  await writeFile(path.join(root, '.relay', 'config.json'), JSON.stringify({ metricsRates: rates }));
+  await compare(2, rates);
+  await rm(ledger);
+  await compare(2, rates);
+  const cache = await readFile(path.join(root, '.relay', 'metrics-scan.json'), 'utf8');
+  assert.doesNotMatch(cache, /first\.jsonl|second\.jsonl|delegate this|tool_result/);
+  await writeFile(path.join(root, '.relay', 'metrics-scan.json'), '{');
+  await compare(2, rates);
+});
+
 test('collectMetrics never creates .relay in a repo that has not exported anything', async () => {
   const root = await makeRepo();
   const transcript = path.join(root, 'session.jsonl');
@@ -163,7 +221,6 @@ test('costOf prefers exact match and longest prefix, and handles partial usage s
 });
 
 test('collectMetrics and buildReport support legacy .agent-task-bridge repos and merge split imports', async () => {
-  const { rename } = await import('node:fs/promises');
   const root = await makeRepo();
   const task = await exportFixture(root);
   const { importResult } = await import('../src/importer.mjs');
@@ -194,8 +251,12 @@ test('collectMetrics and buildReport support legacy .agent-task-bridge repos and
   assert.equal(report.tasks.length, 1);
   assert.equal(report.tasks[0].imports, 1);
   assert.equal(report.tasks[0].integrated, true);
+  assert.equal(report.tasks[0].lifecycle, 'integrated');
+  assert.doesNotMatch(formatMetrics(report), /integrated, integrated/);
+  assert.equal(report.tasks[0].validationPassed, null);
+  assert.doesNotMatch(formatMetrics(report), /validation FAILED/);
 
   const excludePath = (await runProcess('git', ['rev-parse', '--git-path', 'info/exclude'], { cwd: root })).stdout.trim();
   const excludeText = await readFile(path.isAbsolute(excludePath) ? excludePath : path.join(root, excludePath), 'utf8');
-  assert.match(excludeText, /^|\n\.relay\/\n/);
+  assert.match(excludeText, /^\.relay\/$/m);
 });

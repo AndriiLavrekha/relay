@@ -48,6 +48,26 @@ async function writeConfig(root, value) {
   return file;
 }
 
+test('validate honors configured checks, policy and confirmation and fails the process on failed checks', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'relay-cli-'));
+  await writeConfig(root, {
+    validationPolicy: 'prompt',
+    validationCommands: [{ name: 'custom', command: process.execPath, args: ['-e', 'process.exit(3)'] }],
+  });
+  const validate = (...args) => runProcess(process.execPath, ['bin/relay.mjs', 'validate', '--dir', root, ...args], { allowFailure: true });
+  const blocked = await validate();
+  assert.equal(JSON.parse(blocked.stderr || '{}').error, 'VALIDATION_CONFIRMATION_REQUIRED');
+  const confirmed = await validate('--confirm-validation');
+  assert.equal(confirmed.code, 1);
+  assert.equal(JSON.parse(confirmed.stdout).results[0].exitCode, 3);
+  const skipped = await validate('--validation-policy', 'skip');
+  assert.equal(JSON.parse(skipped.stdout).skipped, true);
+});
+
+test('invalid validation policy is rejected even before validation starts', () => {
+  assert.throws(() => resolveValidationPolicy('typo', {}), { code: 'VALIDATION_POLICY_INVALID' });
+});
+
 test('a missing project config keeps the shipped defaults', async () => {
   const root = await makeRepo();
   const config = await loadProjectConfig(root);

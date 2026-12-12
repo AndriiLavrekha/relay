@@ -45,6 +45,10 @@ test('exportTask writes a self-contained dirty-state capsule and durable task hi
 
   const capsuleText = await readFile(result.outputPath, 'utf8');
   const parsed = parseTaskCapsule(capsuleText);
+  assert.equal(parsed.manifest.context.capsule_bytes, Buffer.byteLength(capsuleText));
+  assert.deepEqual(parsed.manifest, result.manifest);
+  assert.deepEqual(parsed.manifest.context, result.contextSummary);
+  assert.deepEqual(result.handoff.summary.context, result.contextSummary);
   assert.equal(parsed.manifest.schema_version, '1.1');
   assert.equal(parsed.manifest.bridge_version, '1.0.0');
   assert.deepEqual(parsed.manifest.host_owned_steps, parsed.delegation.host_owned_steps);
@@ -63,7 +67,7 @@ test('exportTask writes a self-contained dirty-state capsule and durable task hi
 
   const gitPath = (await runProcess('git', ['rev-parse', '--git-path', 'info/exclude'], { cwd: root })).stdout.trim();
   const excludePath = path.isAbsolute(gitPath) ? gitPath : path.join(root, gitPath);
-  assert.match(await readFile(excludePath, 'utf8'), /^|\n\.relay\/\n/);
+  assert.match(await readFile(excludePath, 'utf8'), /^\.relay\/$/m);
 });
 
 test('exportTask scans rendered metadata even when selected files are clean', async () => {

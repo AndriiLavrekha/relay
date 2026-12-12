@@ -36,6 +36,10 @@ test('create cannot overwrite a baseline file', () => {
 
 test('modify requires an existing baseline', () => {
   assert.equal(classifyDrift({
+    path: 'src/replaced', operation: 'modify', baseline: new Map([['src/replaced', { sha256: 'abc' }]]),
+    current: { exists: true, sha256: null }, editableScope: ['src/**']
+  }), 'INVALID_OPERATION_PRECONDITION');
+  assert.equal(classifyDrift({
     path: 'src/new.js', operation: 'modify', baseline: new Map(),
     current: { exists: false, sha256: null }, editableScope: ['src/**']
   }), 'INVALID_OPERATION_PRECONDITION');

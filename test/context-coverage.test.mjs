@@ -58,6 +58,13 @@ test('evaluateContextCoverage reports omissions, ignored and binary exclusions, 
   assert.equal(coverage.candidateScanCapped, false);
 });
 
+test('a capped scan cannot report full coverage', async () => {
+  const root = await makeRepo();
+  const coverage = await evaluateContextCoverage(root, { editable_scope: ['src/**'] }, [], { maxRepoFiles: 0 });
+  assert.equal(coverage.candidateScanCapped, true);
+  assert.equal(coverage.hasGaps, true);
+});
+
 test('rendered task capsules surface coverage warnings and scope cautions', async () => {
   const root = await makeRepo();
   const coverage = await evaluateContextCoverage(root, delegation, [{ path: 'src/kept.js' }]);

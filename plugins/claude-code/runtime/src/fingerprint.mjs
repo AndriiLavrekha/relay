@@ -28,6 +28,15 @@ async function readTsOptions(file, depth = 0) {
   return { ...parent, ...(config.compilerOptions ?? {}) };
 }
 
+export async function detectPackageManager(root, pkg) {
+  if (typeof pkg.packageManager === 'string' && pkg.packageManager.trim()) return pkg.packageManager.trim().split('@')[0];
+  if (await exists(path.join(root, 'pnpm-lock.yaml'))) return 'pnpm';
+  if (await exists(path.join(root, 'yarn.lock'))) return 'yarn';
+  if (await exists(path.join(root, 'bun.lockb')) || await exists(path.join(root, 'bun.lock'))) return 'bun';
+  if (await exists(path.join(root, 'package.json')) || await exists(path.join(root, 'package-lock.json'))) return 'npm';
+  return null;
+}
+
 export async function fingerprintProject(repoRoot) {
   const packagePath = path.join(repoRoot, 'package.json');
   let pkg = {};
@@ -35,12 +44,7 @@ export async function fingerprintProject(repoRoot) {
   const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
   const knownFrameworks = ['fastify', 'express', 'koa', 'hapi', 'nestjs', '@nestjs/core', 'next', 'react', 'vue', 'svelte', 'vitest', 'jest'];
   const frameworks = knownFrameworks.filter((name) => Object.hasOwn(deps, name));
-  let packageManager = null;
-  if (typeof pkg.packageManager === 'string') packageManager = pkg.packageManager.split('@')[0];
-  if (!packageManager && await exists(path.join(repoRoot, 'pnpm-lock.yaml'))) packageManager = 'pnpm';
-  if (!packageManager && await exists(path.join(repoRoot, 'yarn.lock'))) packageManager = 'yarn';
-  if (!packageManager && await exists(path.join(repoRoot, 'package-lock.json'))) packageManager = 'npm';
-  if (!packageManager && await exists(packagePath)) packageManager = 'npm';
+  const packageManager = await detectPackageManager(repoRoot, pkg);
   const tsconfig = await exists(path.join(repoRoot, 'tsconfig.json'));
   const tsOptions = tsconfig ? await readTsOptions(path.join(repoRoot, 'tsconfig.json')) : {};
   return {

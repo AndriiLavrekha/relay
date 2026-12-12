@@ -2,17 +2,20 @@
 // ChatGPT leg of the benchmark: export the same scenarios as Task Capsules, import the worker's replies, grade them with the
 // same hidden tests, and compare against the Claude arms. See bench/README.md.
 //   node bench/chatgpt.mjs prepare [--scenarios a,b] [--reps N]
+//   node bench/chatgpt.mjs reference                       (offline round trips with known solutions)
 //   node bench/chatgpt.mjs grade <task-dir> --reply <reply.md|result.zip> [--label chatgpt-thinking]
 //   node bench/chatgpt.mjs regrade --batch main           (token-free: re-grades the Claude patches with the same metrics)
 //   node bench/chatgpt.mjs compare --batch main
 //   node bench/chatgpt.mjs fake-reply <task-dir>           (writes the reference solution as a reply, to verify the pipeline)
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { cleanupIsolatedStaging } from '../src/staging.mjs';
 import { REPO, RESULTS, applyHidden, buildWorkdir, git, loadScenarios, materialize, sh } from './lib.mjs';
 
 const CLI = path.join(REPO, 'bin', 'relay.mjs');
-const OUT = path.join(RESULTS, 'chatgpt');
 const [command = 'help', ...rest] = process.argv.slice(2);
+const OUT = command === 'reference' ? mkdtempSync(path.join(tmpdir(), 'relay-reference-')) : path.join(RESULTS, 'chatgpt');
 const positional = rest.filter((a, i) => !a.startsWith('--') && !rest[i - 1]?.startsWith('--'));
 const opts = Object.fromEntries(rest.flatMap((a, i) => (a.startsWith('--') ? [[a.slice(2), rest[i + 1]?.startsWith('--') || rest[i + 1] === undefined ? true : rest[i + 1]]] : [])));
 const scenarios = loadScenarios();
@@ -97,7 +100,9 @@ function prepare() {
     cpSync(tmp, path.join(dir, 'repo'), { recursive: true });
     rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
     writeFileSync(path.join(dir, 'delegation.json'), JSON.stringify(delegationFor(s), null, 2));
+    const started = Date.now();
     const r = bridge(`export --delegation "${path.join(dir, 'delegation.json')}" --repo "${path.join(dir, 'repo')}" --source-agent bench --json`);
+    const exportMs = Date.now() - started;
     if (r.code !== 0) throw new Error(`export failed for ${id}:\n${r.out}`);
     writeFileSync(path.join(dir, 'export-output.json'), r.out);
     const tasks = path.join(dir, 'repo', '.relay', 'tasks');
@@ -114,10 +119,11 @@ function prepare() {
       '5. Do not edit or "fix" the reply. Measure it as returned.',
       '6. Grade: `node bench/chatgpt.mjs grade "' + dir + '" --reply <path to reply.md or result.zip> --label <model/mode>`',
       '', `Capsule size: ${bytes} bytes (about ${Math.round(bytes / 4)} tokens).`, ''].join('\n'));
-    index.push({ id, rep, dir, taskId, bytes });
+    index.push({ id, rep, dir, taskId, bytes, exportMs });
     console.log(`prepared ${path.basename(dir)}  task ${taskId}  capsule ${bytes} bytes`);
   }
-  if (index.length) writeStartHere();
+  if (index.length && command !== 'reference') writeStartHere();
+  return index;
 }
 
 function writeStartHere() {
@@ -159,21 +165,21 @@ function fakeReply(dir) {
 
 // ---- grade (ChatGPT replies) ------------------------------------------------------------------------------------------
 
-function grade() {
-  const dir = path.resolve(positional[0]);
+async function grade(dir, replyPath, label) {
   const id = path.basename(dir).split('__')[0];
   const s = scenarios[id];
   const repo = path.join(dir, 'repo');
   if (!s || !existsSync(repo)) throw new Error(`not a prepared task dir: ${dir}`);
-  if (!opts.reply || opts.reply === true) throw new Error('pass --reply <reply.md|result.zip>');
-  const reply = path.resolve(String(opts.reply));
+  if (!replyPath || replyPath === true) throw new Error('pass --reply <reply.md|result.zip>');
+  const reply = path.resolve(String(replyPath));
   const capsuleBytes = statSync(path.join(dir, 'task.md')).size;
   const record = {
-    runId: path.basename(dir), scenario: id, size: s.size, worker: String(opts.label ?? 'chatgpt'), ts: new Date().toISOString(),
+    runId: path.basename(dir), scenario: id, size: s.size, worker: label, ts: new Date().toISOString(),
     replyBytes: statSync(reply).size, capsuleBytes, tokensIn: Math.round(capsuleBytes / 4), tokensOut: Math.round(statSync(reply).size / 4),
   };
   const fail = (why) => ({ ...record, protocolOk: false, importError: why.slice(0, 400), pass: false, accept: false, regress: false, accuracy: 0, diffLines: 0, filesChanged: 0, outOfScope: [] });
   let result;
+  const started = Date.now();
   const imp = bridge(`import "${reply}" --repo "${repo}" --json --validation-policy skip`);
   let parsed = null;
   try { parsed = JSON.parse(imp.out); } catch { /* handled below */ }
@@ -181,6 +187,11 @@ function grade() {
   else {
     const branch = `bench-result-${Date.now().toString(36)}`;
     const integ = bridge(`integrate ${parsed.importId} --mode branch --branch ${branch} --confirm --repo "${repo}"`);
+    record.importAndIntegrateMs = Date.now() - started;
+    if (command === 'reference' && parsed.stagingRoot) {
+      const cleanup = await cleanupIsolatedStaging({ repoRoot: repo, stagingRoot: parsed.stagingRoot });
+      if (!cleanup.removed) throw new Error(JSON.stringify(cleanup.errors));
+    }
     if (integ.code !== 0) result = fail(`integrate failed: ${integ.out}`);
     else {
       // Grade a clean clone of the result branch: the repo's .relay/ holds candidate copies of test files that node --test would pick up.
@@ -194,6 +205,8 @@ function grade() {
       result = { ...record, protocolOk: true, resultStatus: parsed.resultStatus, stagedFiles: parsed.stagedFiles?.length ?? 0, withheld: parsed.excludedPaths?.length ?? 0, conflicts: parsed.conflicts?.length ?? 0, ...g };
     }
   }
+  result.gradeMs = Date.now() - started;
+  if (command === 'reference') return result;
   appendFileSync(path.join(OUT, 'grades.jsonl'), `${JSON.stringify(result)}\n`);
   console.log(`${result.pass ? 'PASS' : 'FAIL'} ${result.runId} [${result.worker}] hidden tests ${result.hiddenTests?.pass ?? 0}/${result.hiddenTests?.total ?? '?'}, regression ${result.regress ? 'ok' : 'FAILED'}, out-of-scope files: ${result.outOfScope.length}, diff ${result.diffLines} lines${result.importError ? `\n  ${result.importError}` : ''}`);
 }
@@ -257,9 +270,26 @@ function compare() {
   console.log(text);
 }
 
-if (command === 'prepare') prepare();
+if (command === 'reference') {
+  try {
+    const tasks = prepare();
+    if (!tasks.length) throw new Error('No reference tasks selected');
+    for (const { dir, exportMs } of tasks) {
+      const repo = path.join(dir, 'repo');
+      git(['config', 'user.name', 'Relay benchmark'], repo);
+      git(['config', 'user.email', 'benchmark@example.invalid'], repo);
+      const start = Date.now();
+      fakeReply(dir);
+      const result = await grade(dir, path.join(dir, 'fake-reply.md'), 'reference');
+      console.log(JSON.stringify({ node: process.version, exportMs, elapsedMs: Date.now() - start + exportMs, retries: 0, ...result }));
+      if (!result.pass || !result.hiddenTests?.pass || result.outOfScope.length || result.conflicts) process.exitCode = 1;
+    }
+  } finally {
+    rmSync(OUT, { recursive: true, force: true, maxRetries: 3 });
+  }
+} else if (command === 'prepare') prepare();
 else if (command === 'fake-reply') fakeReply(path.resolve(positional[0]));
-else if (command === 'grade') grade();
+else if (command === 'grade') await grade(path.resolve(positional[0]), opts.reply, String(opts.label ?? 'chatgpt'));
 else if (command === 'regrade') regrade();
 else if (command === 'compare') compare();
-else console.log('commands: prepare | grade <dir> --reply f [--label x] | regrade | compare | fake-reply <dir> (see header of bench/chatgpt.mjs)');
+else console.log('commands: reference | prepare | grade <dir> --reply f [--label x] | regrade | compare | fake-reply <dir> (see header of bench/chatgpt.mjs)');
