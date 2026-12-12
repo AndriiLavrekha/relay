@@ -6,6 +6,32 @@ import { runProcess } from '../src/process.mjs';
 
 const root = process.cwd();
 
+test('CI reports platform exclusions but fails on unexpected test skips', async () => {
+  const { default: checkSkips } = await import('../scripts/check-skips.mjs');
+  const name = process.platform === 'win32'
+    ? 'a symlinked project config is rejected'
+    : 'assertOutsideRepository rejects a Windows junction staging parent';
+  const skip = (name, reason) => ({ type: 'test:pass', data: { name, skip: reason } });
+  let log = '';
+  for await (const line of checkSkips([skip(name, true)])) log += line;
+  assert.ok(log.includes(name));
+  await assert.rejects(async () => {
+    for await (const line of checkSkips([skip('broken fixture', 'missing tool')])) log += line;
+  }, /unexpected.*skip/i);
+  assert.match(log, /broken fixture.*missing tool/);
+});
+
+test('package gate rejects missing guide targets and absent CLI commands', async () => {
+  const { checkCommands, checkLinks } = await import('../scripts/check-package.mjs');
+  assert.throws(() => checkCommands('Usage:\n  relay version\n'), /export/);
+  const files = ['docs/user-guide.md', 'examples/sample.json'];
+  checkLinks(files[0], '[fixture](../examples/sample.json#section) [link](https://example.com)', files);
+  assert.throws(() => checkLinks(files[0], '[missing](missing.md)', files), /missing.md/);
+  const guides = new Map([['README.md', '# Install & run']]);
+  checkLinks(files[0], '[install](../README.md#install--run)', [...files, 'README.md'], guides);
+  assert.throws(() => checkLinks(files[0], '[install](../README.md#removed)', [...files, 'README.md'], guides), /#removed/);
+});
+
 async function readJson(relative) {
   return JSON.parse(await readFile(path.join(root, relative), 'utf8'));
 }
@@ -18,6 +44,9 @@ async function canonicalRuntimeFiles() {
 for (const provider of ['claude-code', 'codex', 'gemini']) {
   test(`${provider} bundle contains an exact runnable copy of the shared runtime`, async () => {
     const files = await canonicalRuntimeFiles();
+    const runtime = path.join(root, 'plugins', provider, 'runtime');
+    const bundledModules = (await readdir(path.join(runtime, 'src'))).sort();
+    assert.deepEqual(bundledModules, files.slice(1).map((file) => path.basename(file)));
     for (const relative of files) {
       const canonical = await readFile(path.join(root, relative));
       const bundled = await readFile(path.join(root, 'plugins', provider, 'runtime', relative));

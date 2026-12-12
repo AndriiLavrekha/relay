@@ -27,6 +27,8 @@ const delegation = {
 test('delegation validation normalizes a valid request and rejects missing requirements', () => {
   const valid = validateDelegationRequest(delegation);
   assert.equal(valid.work_type, 'code');
+  assert.throws(() => validateDelegationRequest({ ...delegation, editable_scope: undefined }), /editable_scope/);
+  assert.deepEqual(validateDelegationRequest({ ...delegation, work_type: 'research', editable_scope: undefined }).editable_scope, []);
   assert.deepEqual(valid.editable_scope, ['src/retry/**', 'test/retry/**']);
   assert.throws(() => validateDelegationRequest({ ...delegation, objective: '' }), /objective/i);
   assert.throws(() => validateDelegationRequest({ ...delegation, work_unit: undefined }), /work_unit/i);

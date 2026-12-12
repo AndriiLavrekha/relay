@@ -1,7 +1,7 @@
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { assertSafeStorageRoot, atbRoot, loadStoredTask } from './storage.mjs';
-import { FILE_ROLES } from './delegation.mjs';
+import { FILE_ROLES, formatCriterion } from './delegation.mjs';
 import { exportTask } from './exporter.mjs';
 
 function list(values) {
@@ -36,7 +36,7 @@ ${list(delegation?.deliverables)}
 
 ## Acceptance criteria and evidence
 
-${list(delegation?.acceptance_criteria)}
+${list(delegation?.acceptance_criteria?.map(formatCriterion))}
 
 Return assumptions, unresolved work, validation claims, and acceptance evidence explicitly. A partial or blocked result is acceptable when clearly reported; complete resulting files are still required for every returned operation.
 ${delegation?.host_owned_steps?.length ? `\nHost-owned steps stay with the local agent. Do not fail the task only because these cannot run in the sandbox:\n\n${list(delegation.host_owned_steps)}\n` : ''}
@@ -77,7 +77,7 @@ export function formatTaskSummary({ manifest, delegation = {}, lifecycle = 'expo
     workUnit: delegation.work_unit ?? null,
     files: contextSummary.per_file ?? [],
     context: contextSummary,
-    nextAction: lifecycle === 'exported' ? 'Upload kickoff.md and task.md to the external worker.' : 'Inspect the persisted lifecycle and review artifacts.',
+    nextAction: lifecycle === 'exported' ? 'Upload task.md and paste kickoff.md as the prompt.' : 'Inspect the persisted lifecycle and review artifacts.',
   };
 }
 
@@ -112,7 +112,7 @@ export async function createFollowUpCapsule({ repoRoot, importId, review: provid
   const original = await loadStoredTask(repoRoot, taskId);
   const unresolved = (review.acceptance?.criteria ?? [])
     .filter((criterion) => criterion.status !== 'verified' && criterion.status !== 'deferred_to_host')
-    .map((criterion) => criterion.text);
+    .map(({ id, text, owner, checks }) => owner ? { id, text, owner, checks } : text);
   const withheld = review.withheldFiles ?? [];
   const originalFiles = original.delegation.files ?? {};
   // Context is re-read from the current checkout, so files integrated or changed since the original export are current.
@@ -129,7 +129,7 @@ export async function createFollowUpCapsule({ repoRoot, importId, review: provid
     work_unit: 'Resolve only the persisted review findings and return complete resulting files.',
     current_work_state: `A previous attempt (import ${importId}) left these criteria unresolved. The embedded files are the current repository state.${withheld.length ? ` Previously withheld files: ${withheld.join(', ')}.` : ''}`,
     deliverables: ['Complete resulting files for resolved work', 'REPORT.md with validation claims and unresolved work'],
-    acceptance_criteria: unresolved.length ? unresolved : original.delegation.acceptance_criteria,
+    acceptance_criteria: review.acceptance?.criteria ? unresolved : original.delegation.acceptance_criteria,
     files,
   };
   const exported = await exportTask({

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile, access, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProcess } from '../src/process.mjs';
@@ -20,7 +20,7 @@ const LONG_FILE = Array.from({ length: 60 }, (_, i) => `export const v${i} = ${i
 
 async function exists(file) { try { await access(file); return true; } catch { return false; } }
 
-async function fixture({ files = {}, scripts = { test: 'node -e "process.exit(0)"' }, ignore = ['node_modules/'] } = {}) {
+async function fixture({ files = {}, scripts = { test: 'node -e "process.exit(0)"' }, ignore = ['node_modules/'], criteria = ['Values change'] } = {}) {
   const repo = await mkdtemp(path.join(tmpdir(), 'atb-round-trip-'));
   const all = {
     'package.json': JSON.stringify({ name: 'fixture', private: true, scripts }, null, 2) + '\n',
@@ -41,7 +41,7 @@ async function fixture({ files = {}, scripts = { test: 'node -e "process.exit(0)
     sourceAgent: 'test',
     delegationRequest: {
       objective: 'Change the fixture', work_unit: 'Edit src files', work_type: 'code', title: 'Fixture task',
-      deliverables: ['Complete files'], editable_scope: ['src/**'], acceptance_criteria: ['Values change'], non_goals: [],
+      deliverables: ['Complete files'], editable_scope: ['src/**'], acceptance_criteria: criteria, non_goals: [],
       files: { editable, reference: [], contract: [], validation: ['package.json'], configuration: [] },
     },
   });
@@ -70,16 +70,61 @@ function statuses(report) {
 }
 
 test('staging validation resolves git-ignored node_modules and leaves the real directory intact', async () => {
-  const value = await fixture({ scripts: { test: 'node -e "require(\'fake-dep\')"' } });
-  await mkdir(path.join(value.repo, 'node_modules', 'fake-dep'), { recursive: true });
-  await writeFile(path.join(value.repo, 'node_modules', 'fake-dep', 'index.js'), 'module.exports = 1;\n');
+  const value = await fixture({
+    scripts: { test: 'node -e "require(\'fake-dep\')"' },
+    criteria: [{ id: 'check-test', text: 'Load dependency', checks: ['test'] }, { id: 'release', text: 'Release', owner: 'host' }],
+  });
+  const modules = path.join(value.repo, 'node_modules');
+  const store = path.join(modules, '.pnpm', 'fake-dep');
+  await mkdir(store, { recursive: true });
+  await writeFile(path.join(store, 'index.js'), 'module.exports = 1;\n');
+  await symlink(store, path.join(modules, 'fake-dep'), 'junction');
+  await symlink(path.join(modules, 'absent'), path.join(modules, 'broken'), 'junction');
   const zip = await resultZip(value, [{ path: 'src/a.js', content: 'export const a = 2;\n' }]);
   const report = await importResult({ repoRoot: value.repo, resultPath: zip, validationPolicy: 'safe' });
   assert.equal(statuses(report)['src/a.js'], 'CLEAN_UNCHANGED');
   assert.deepEqual(report.validation.dependencyLinks, ['node_modules']);
   assert.equal(report.validation.results.find((result) => result.name === 'test').status, 'PASS');
+  assert.equal(report.validation.passed, true);
+  assert.equal(report.validation.partial, false);
+  assert.deepEqual(report.acceptance.criteria.map(({ id, status }) => [id, status]), [['check-test', 'verified'], ['release', 'deferred_to_host']]);
   assert.equal(await exists(path.join(report.stagingRoot, 'node_modules')), false, 'link is removed after validation');
   assert.equal(await exists(path.join(value.repo, 'node_modules', 'fake-dep', 'index.js')), true, 'real dependency directory survives');
+});
+
+test('a passing consumer of an active workspace package cannot certify its broken staged copy', async () => {
+  const value = await fixture({
+    scripts: { test: 'node src/consumer/test.cjs' },
+    criteria: [{ id: 'run-test', text: 'Library keeps its contract', checks: ['test'] }],
+    files: {
+      'src/consumer/package.json': JSON.stringify({ name: 'consumer' }),
+      'src/consumer/test.cjs': 'require("node:assert/strict").equal(require("@fixture/lib"), 1);\n',
+      'src/lib/package.json': JSON.stringify({ name: '@fixture/lib', main: 'index.cjs' }),
+      'src/lib/index.cjs': 'module.exports = 1;\n',
+    },
+  });
+  const scope = path.join(value.repo, 'node_modules', '@fixture');
+  await mkdir(scope, { recursive: true });
+  await symlink(path.join(value.repo, 'src/lib'), path.join(scope, 'lib'), 'junction');
+  const zip = await resultZip(value, [{ path: 'src/lib/index.cjs', content: 'module.exports = 2;\n' }]);
+  const report = await importResult({ repoRoot: value.repo, resultPath: zip });
+  assert.equal(report.validation.results[0].status, 'PASS');
+  assert.equal(await readFile(path.join(report.stagingRoot, 'src/lib/index.cjs'), 'utf8'), 'module.exports = 2;\n');
+  assert.equal(report.validation.passed, null);
+  assert.equal(report.validation.partial, true);
+  assert.equal(report.acceptance.criteria[0].status, 'unverified');
+  assert.equal(report.validation.reason, 'WORKSPACE_LINKS_ACTIVE');
+  assert.deepEqual(report.validation.workspaceLinks, [{ path: 'node_modules/@fixture/lib', resolvesTo: 'src/lib' }]);
+  assert.equal(await exists(path.join(report.stagingRoot, 'node_modules')), false);
+  assert.equal(await readFile(path.join(scope, 'lib/index.cjs'), 'utf8'), 'module.exports = 1;\n');
+  const review = JSON.parse(await readFile(report.reviewPath, 'utf8'));
+  assert.equal(review.partial, true);
+  await writeFile(path.join(value.repo, '.relay', 'config.json'), JSON.stringify({
+    validationCommands: [{ name: 'direct', command: 'node', args: ['-e', 'require("node:assert/strict").equal(require("./src/lib"), 1)'] }],
+  }));
+  const direct = await importResult({ repoRoot: value.repo, resultPath: zip });
+  assert.equal(direct.validation.passed, false, 'a direct test of the staged workspace must retain its failure');
+  assert.equal(direct.validation.results[0].status, 'FAIL');
 });
 
 test('staging cleanup never deletes the real dependency directory through a live link', async () => {
@@ -194,6 +239,14 @@ test('a truncated text reply is rejected instead of staging a partial file', () 
   assert.throws(() => parseResultReply(`<<<ATB_RESULT:${boundary}>>>\n<<<ATB_FILE:${boundary}>>> src/a.js\nexport const a`), (error) => error.code === 'INVALID_RESULT_REPLY');
 });
 
+test('a later end marker cannot silently combine two result blocks', () => {
+  const header = '<<<ATB_RESULT:abc>>>\n<<<ATB_FILE:abc>>> a.js\nfirst\n';
+  for (const marker of ['<<<ATB_FILE:abc>>> b.js', '<<<ATB_REPORT:abc>>>', '<<<ATB_DELETE:abc>>> c.js']) {
+    assert.throws(() => parseResultReply(header + marker + '\nsecond\n<<<ATB_END:abc>>>'), { code: 'INVALID_RESULT_REPLY' });
+  }
+  assert.throws(() => parseResultReply('<<<ATB_RESULT:abc>>>\nstatus: complete'), { code: 'INVALID_RESULT_REPLY' });
+});
+
 test('the packer script embedded in the capsule produces an importable Result Capsule', async (t) => {
   const python = (await runProcess('python3', ['--version'], { allowFailure: true }).catch(() => null))?.code === 0 ? 'python3'
     : (await runProcess('python', ['--version'], { allowFailure: true }).catch(() => null))?.code === 0 ? 'python' : null;
@@ -213,6 +266,9 @@ test('the packer script embedded in the capsule produces an importable Result Ca
   const report = await importResult({ repoRoot: value.repo, resultPath: out, validationPolicy: 'skip' });
   assert.deepEqual(statuses(report), { 'src/a.js': 'CLEAN_UNCHANGED', 'src/new.js': 'NEW_EXPECTED' });
   assert.equal(report.resultSummary, 'packed');
+  await writeFile(path.join(sandbox, 'atb_out', 'REPORT.md'), '# Summary\nFindings.\n');
+  const research = await runProcess(python, ['pack_result.py', '--status', 'research-only', '--out', out], { cwd: sandbox, allowFailure: true });
+  assert.equal(research.code, 2);
 
   await writeFile(path.join(sandbox, 'atb_out', 'files', 'src', 'a.js'), 'export const a = 3;\n// ... existing code\n');
   const warned = await runProcess(python, ['pack_result.py', '--status', 'complete', '--out', out], { cwd: sandbox, allowFailure: true });

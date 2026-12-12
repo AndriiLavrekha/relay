@@ -87,7 +87,7 @@ test('inspectResultCapsule rejects unsupported operations before import', async 
 });
 
 test('inspectResultCapsule validates schema 1.1 status and raw payload integrity', async () => {
-  const content = Buffer.from('export const a = 2;\n');
+  const content = Buffer.from('\uFEFFexport const a = 2;\n');
   const file = await writeResult([
     { name: 'manifest.json', data: Buffer.from(JSON.stringify(v11Manifest({ path: 'src/a.js', operation: 'modify', sha256: sha256Buffer(content), size_bytes: content.length }))) },
     { name: 'files/src/a.js', data: content },
@@ -97,6 +97,7 @@ test('inspectResultCapsule validates schema 1.1 status and raw payload integrity
   assert.equal(result.manifest.status, 'complete');
   assert.equal(result.files[0].size_bytes, content.length);
   assert.equal(result.files[0].sha256, sha256Buffer(content));
+  assert.equal(result.files[0].content, content.toString('utf8'));
   assert.match(result.archive_sha256, /^[0-9a-f]{64}$/);
 });
 
@@ -128,6 +129,11 @@ test('inspectResultCapsule validates status and report requirements for schema 1
     { name: 'files/notes/result.md', data: content },
   ]);
   await assert.rejects(() => inspectResultCapsule(missingReport), /REPORT\.md|report/i);
+  const researchWithDelete = await writeResult([
+    { name: 'manifest.json', data: JSON.stringify(v11Manifest({ path: 'src/a.js', operation: 'delete' }, { status: 'research-only', result_type: 'research' })) },
+    { name: 'REPORT.md', data: '# Summary\nResearch' },
+  ]);
+  await assert.rejects(inspectResultCapsule(researchWithDelete), { code: 'INVALID_RESULT_MANIFEST' });
 });
 
 test('inspectResultCapsule marks legacy results with a legacy integrity warning', async () => {

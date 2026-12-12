@@ -72,9 +72,12 @@ export function parseResultReply(rawText) {
         if (block.type === 'file') result.files.push({ path: block.path, content: blockContent(block.lines) });
         else result.report = blockContent(block.lines);
         block = null;
+      } else if (trimmed.startsWith(markers.file) || trimmed.startsWith(markers.remove) || trimmed === markers.report || trimmed === header[0]) {
+        throw invalid(`Reply block for ${block.path ?? 'REPORT'} is missing its ${markers.end} line before the next block`);
       } else block.lines.push(line);
       continue;
     }
+    if (trimmed === header[0] || trimmed === markers.end) throw invalid(`Unexpected reply marker: ${trimmed}`);
     if (trimmed.startsWith(markers.file)) {
       const repoPath = cleanPath(trimmed.slice(markers.file.length), i + 1);
       claim(repoPath, i + 1);
@@ -95,6 +98,7 @@ export function parseResultReply(rawText) {
   if (block) throw invalid(`Reply block for ${block.path ?? 'REPORT'} is missing its ${markers.end} line; the reply may be truncated`);
   result.status ??= 'complete';
   if (!RESULT_STATUSES.has(result.status)) throw invalid(`Invalid reply status: ${result.status}`);
+  if (result.status === 'complete' && !result.files.length && !result.deletes.length) throw invalid('Complete reply has no file operations');
   return result;
 }
 

@@ -70,6 +70,8 @@ def main():
         errors.append("REPORT.md is required when status is " + args.status)
     if args.status == "complete" and not declared:
         errors.append("no changed files found under " + files_root)
+    if args.status == "research-only" and declared:
+        errors.append("research-only results must contain only the report and manifest")
     if errors:
         for message in errors:
             print("ERROR: " + message)

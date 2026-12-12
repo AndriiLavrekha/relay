@@ -43,6 +43,16 @@ test('fingerprintProject identifies Node/npm/TypeScript scripts and frameworks',
   assert.ok(nodeMajor >= 22, `expected Node.js >=22, got ${fp.runtime.node}`);
 });
 
+test('fingerprint and validation agree when the package manager is inferred from bun.lock', async () => {
+  const root = await makeNodeRepo();
+  await writeFile(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: 'example' } }));
+  await writeFile(path.join(root, 'bun.lock'), '');
+  const { discoverValidationCommands } = await import('../src/validation.mjs');
+  const [check] = await discoverValidationCommands(root);
+  assert.equal(check.packageManager, 'bun');
+  assert.equal((await fingerprintProject(root)).package_manager, check.packageManager);
+});
+
 test('fingerprintProject reports tsconfig strictness through extends and declared tooling versions', async () => {
   const root = await makeNodeRepo();
   await writeFile(path.join(root, 'tsconfig.base.json'), '{\n  // shared\n  "compilerOptions": { "strict": true, "noUncheckedIndexedAccess": true, "target": "ES2022", },\n  "$comment": "see http://x.test/a,b",\n}\n');
@@ -73,6 +83,12 @@ test('collectContext reads exact working-tree content and de-duplicates files by
   assert.equal(source.language, 'typescript');
   assert.ok(result.estimated_tokens > 0);
   assert.deepEqual(result.repositoryTree, ['package.json', 'src/index.ts']);
+});
+
+test('collectContext rejects text that cannot round-trip as UTF-8', async () => {
+  const root = await makeNodeRepo();
+  await writeFile(path.join(root, 'src', 'index.ts'), Buffer.from([0xff, 0x61]));
+  await assert.rejects(collectContext(root, { files: { editable: ['src/index.ts'] } }), { code: 'INVALID_UTF8' });
 });
 
 test('collectContext rejects binary source files', async () => {

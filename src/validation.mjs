@@ -1,9 +1,10 @@
-import { readFile, readdir, access, mkdtemp, lstat, stat, mkdir, symlink, unlink, rmdir } from 'node:fs/promises';
+import { readFile, readdir, access, mkdtemp, lstat, stat, mkdir, realpath, symlink, unlink, rmdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { abortReason, runProcess } from './process.mjs';
 import { AtbError } from './errors.mjs';
 import { sha256Buffer } from './hash.mjs';
+import { detectPackageManager } from './fingerprint.mjs';
 
 const VALIDATION_CONFIG_BASENAMES = new Set([
   'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb',
@@ -53,14 +54,6 @@ export async function buildValidationEnvironment({ repoRoot, policy = VALIDATION
   }
   if (process.platform === 'win32' && process.env.ComSpec) env.ComSpec = process.env.ComSpec;
   return { env, policyName: policy, removedNames: removedNames.sort(), home, repoRoot };
-}
-
-async function packageManager(root, pkg) {
-  if (typeof pkg.packageManager === 'string' && pkg.packageManager.trim()) return pkg.packageManager.split('@')[0];
-  if (await exists(path.join(root, 'pnpm-lock.yaml'))) return 'pnpm';
-  if (await exists(path.join(root, 'yarn.lock'))) return 'yarn';
-  if (await exists(path.join(root, 'bun.lockb')) || await exists(path.join(root, 'bun.lock'))) return 'bun';
-  return 'npm';
 }
 
 async function hasLinkAncestor(repoRoot, repoPath) {
@@ -138,7 +131,7 @@ async function discoverNodeCommands(repoRoot) {
   let pkg;
   try { pkg = JSON.parse(await readFile(path.join(repoRoot, 'package.json'), 'utf8')); }
   catch { return []; }
-  const manager = await packageManager(repoRoot, pkg);
+  const manager = await detectPackageManager(repoRoot, pkg);
   const scripts = pkg.scripts ?? {};
   const definitions = [
     ['format', 'format:check'],
@@ -217,12 +210,37 @@ export async function resolveValidationCommands(repoRoot, projectConfig = null) 
   return specs;
 }
 
-// shortcut: workspace symlinks inside a linked node_modules (pnpm/yarn workspaces) and Python editable
-// installs still resolve to the active repo's packages, so cross-package monorepo tests can pass against
-// unchanged code; use validationCommands with a per-package test when that matters.
+// Check direct packages and @scope/package links. pnpm's ordinary store links stay inside node_modules.
+async function workspacePackageLinks(root, modules) {
+  const links = [];
+  async function inspect(directory) {
+    for (const entry of await readdir(path.join(root, directory), { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const relative = `${directory}/${entry.name}`;
+      if (directory === modules && entry.isDirectory() && entry.name.startsWith('@')) {
+        await inspect(relative);
+      } else if (entry.isSymbolicLink()) {
+        let target;
+        try { target = await realpath(path.join(root, relative)); }
+        catch (error) {
+          if (error.code === 'ENOENT') continue;
+          throw error;
+        }
+        const resolved = path.relative(root, target);
+        if (path.isAbsolute(resolved) || resolved === '..' || resolved.startsWith(`..${path.sep}`)) continue;
+        if (resolved.split(path.sep).includes('node_modules')) continue;
+        links.push({ path: relative, resolvesTo: resolved.replaceAll('\\', '/') || '.' });
+      }
+    }
+  }
+  await inspect(modules);
+  return links;
+}
+
 export async function linkDependencyDirectories(repoRoot, stagingRoot) {
   const listed = await runProcess('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], { cwd: repoRoot, allowFailure: true });
   if (listed.code !== 0) return [];
+  const root = await realpath(repoRoot);
   const links = [];
   for (const entry of listed.stdout.split('\0')) {
     const relative = entry.replaceAll('\\', '/').replace(/\/+$/, '');
@@ -237,9 +255,10 @@ export async function linkDependencyDirectories(repoRoot, stagingRoot) {
       if (!sourceInfo?.isDirectory() || await hasLinkAncestor(repoRoot, relative)) continue;
       if (await lstat(target).catch(() => null)) continue;
       if (await hasLinkAncestor(stagingRoot, segments.slice(0, -1).join('/'))) continue;
+      const workspaceLinks = segments.at(-1) === 'node_modules' ? await workspacePackageLinks(root, relative) : [];
       await mkdir(path.dirname(target), { recursive: true });
       await symlink(source, target, 'junction');
-      links.push({ path: relative, target });
+      links.push({ path: relative, target, workspaceLinks });
     } catch { /* validation reports the missing dependency instead */ }
   }
   return links;
@@ -291,6 +310,14 @@ export async function runValidation(stagingRoot, commands, {
   if (policy === VALIDATION_POLICIES.skip) return { passed: null, policy, skipped: true, results: [] };
   if (policy === VALIDATION_POLICIES.prompt && !confirmed) throw new AtbError('VALIDATION_CONFIRMATION_REQUIRED', 'Validation requires explicit confirmation under the prompt policy');
   const environment = await buildValidationEnvironment({ repoRoot, policy });
+  try {
+    return await runChecks(stagingRoot, commands, environment, { signal, policy, timeoutMs, maxOutputBytes });
+  } finally {
+    await rm(environment.home, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+async function runChecks(stagingRoot, commands, environment, { signal, policy, timeoutMs, maxOutputBytes }) {
   const results = [];
   for (const spec of commands) {
     throwIfAborted(signal);

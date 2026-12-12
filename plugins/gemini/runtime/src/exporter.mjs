@@ -109,6 +109,7 @@ export async function exportTask({
     bridge_version: PACKAGE_VERSION,
     hash_algorithm: 'sha256',
     task_id: taskId,
+    file_boundary: `ATB_${taskId}_${crypto.randomBytes(8).toString('hex')}`,
     created_at: new Date().toISOString(),
     exporter_version: PACKAGE_VERSION,
     host_owned_steps: delegation.host_owned_steps,
@@ -134,17 +135,16 @@ export async function exportTask({
     validation,
   };
   const capsuleModel = { manifest, delegation, fingerprint, repositoryTree: context.repositoryTree, validation, files: context.files, coverage };
+  // The byte count includes its own digits and the token estimate in the front matter.
   let capsuleText = renderTaskCapsule(capsuleModel);
   let estimate = estimateTaskCapsule(capsuleText, context.file_breakdown);
-  manifest.context = {
-    ...manifest.context,
-    capsule_bytes: estimate.byteLength,
-    estimated_tokens: estimate.estimatedTokens,
-    safety_margin_tokens: estimate.safetyMarginTokens,
-    per_file: estimate.perFile,
-  };
-  capsuleText = renderTaskCapsule({ ...capsuleModel, manifest });
-  estimate = estimateTaskCapsule(capsuleText, context.file_breakdown);
+  while (manifest.context.capsule_bytes !== estimate.byteLength) {
+    manifest.context.capsule_bytes = estimate.byteLength;
+    manifest.context.estimated_tokens = estimate.estimatedTokens;
+    manifest.context.safety_margin_tokens = estimate.safetyMarginTokens;
+    capsuleText = renderTaskCapsule(capsuleModel);
+    estimate = estimateTaskCapsule(capsuleText, context.file_breakdown);
+  }
   if (Number.isFinite(tokenBudget) && estimate.estimatedTokens > tokenBudget) {
     throw new AtbError('CONTEXT_TOKEN_BUDGET_EXCEEDED', `Rendered Task Capsule exceeds the ${tokenBudget} token budget`, {
       maxTokens: tokenBudget,
@@ -183,13 +183,7 @@ export async function exportTask({
     lifecyclePath,
     handoff,
     manifest,
-    contextSummary: {
-      ...manifest.context,
-      capsule_bytes: estimate.byteLength,
-      estimated_tokens: estimate.estimatedTokens,
-      safety_margin_tokens: estimate.safetyMarginTokens,
-      per_file: estimate.perFile,
-    },
+    contextSummary: manifest.context,
     warnings,
     coverage,
     projectConfig: {

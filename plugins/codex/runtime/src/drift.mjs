@@ -6,7 +6,7 @@ export function classifyDrift({ path, operation, baseline, current, editableScop
     return baseline.has(path) || current.exists ? 'INVALID_OPERATION_PRECONDITION' : 'NEW_EXPECTED';
   }
   if (operation === 'modify' || operation === 'delete') {
-    if (!baseline.has(path) || !current.exists) return 'INVALID_OPERATION_PRECONDITION';
+    if (!baseline.has(path) || !current.exists || !current.sha256) return 'INVALID_OPERATION_PRECONDITION';
     return current.sha256 === baseline.get(path).sha256 ? 'CLEAN_UNCHANGED' : 'LOCAL_CHANGED';
   }
   return 'INVALID_OPERATION_PRECONDITION';

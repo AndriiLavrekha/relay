@@ -1,9 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { LIFECYCLE_STATES, loadLifecycle, transitionLifecycle, writeLifecycle } from '../src/lifecycle.mjs';
+import { LIFECYCLE_STATES, loadLifecycle, loadTaskHistory, transitionLifecycle, writeLifecycle } from '../src/lifecycle.mjs';
+
+test('task history orders attempts by start time and ignores unrelated directories', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'relay-history-'));
+  const taskId = 'atb_task';
+  const write = (importId, at) => writeLifecycle(root, { taskId, importId, state: 'reviewed', events: [{ at }] });
+  await write('import_z', '2026-01-01');
+  await write('import_a', '2026-02-01');
+  await mkdir(path.join(root, '.relay', 'tasks', taskId, 'imports', '.notes'));
+  const history = await loadTaskHistory(root, taskId);
+  assert.equal(history.latest.importId, 'import_a');
+  assert.equal(history.imports.length, 2);
+});
 
 test('transitionLifecycle allows a partial result to become staged', () => {
   const record = { taskId: 'atb_test', importId: 'import_test', state: 'inspected', events: [] };

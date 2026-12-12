@@ -29,6 +29,8 @@ v0.2 keeps `atb_protocol: "1.0"` and adds `schema_version: "1.1"`. Schema 1.1 re
 
 Every non-delete file declaration also includes `sha256` (64 hexadecimal characters) and `size_bytes`. The importer computes both values over the raw ZIP entry before UTF-8 decoding or staging. The observed ZIP SHA-256 is recorded for provenance only; it is not verified against a worker-supplied archive hash. Legacy results without schema or per-file integrity fields remain readable with a `legacy_integrity` warning and cannot provide an unqualified complete result.
 
+Research-only results are report-only and must have an empty `files` array. The embedded Python packer rejects research-only results with file operations.
+
 ## Archive safety
 
 The reference importer treats the ZIP as hostile. It rejects or bounds path traversal, absolute and Windows/UNC paths, reserved `.git`/`.relay`/`.agent-task-bridge` paths, archive symlinks, duplicate entries, encrypted entries, unsupported compression methods, CRC mismatch, ZIP64/multi-disk archives, excessive file counts, excessive individual files, and excessive expanded size. It never extracts the archive directly into the repository. Before staging a returned path, it also rejects any path that would traverse an existing symlink or non-directory ancestor in the isolated worktree.
@@ -42,6 +44,8 @@ Returned changes are classified before staging. Clean unchanged files and expect
 ## Text reply transport
 
 `import` also accepts a saved text reply in the Task Capsule's Option B framing. Any file that does not start with the ZIP local-header signature is treated as a reply (at most 16 MB). The host converts it into a schema 1.1 Result Capsule at `.relay/tasks/<task-id>/replies/reply-<id>.zip` (reading `.agent-task-bridge/` as a legacy fallback), with `transport: "text-reply"` and host-computed `sha256` and `size_bytes`. The capsule then goes through the same inspection, drift, staging, and validation path as a worker ZIP. The import report records `transport`, `replyPath`, and `replyCapsulePath`.
+
+A complete text reply must include at least one file operation. Each file or report block must end before a new block starts. A missing end marker rejects the reply even when a later block has an end marker.
 
 ## Content checks before staging
 
@@ -65,12 +69,20 @@ Parsed sections are Summary, Assumptions, Validation claims, Unresolved work, Fi
 
 ## Host-owned acceptance
 
+For structured criteria, the stored owner takes precedence over keywords. Claims in the result's `acceptance_criteria` may reference the stored criterion by `id`. Claims without IDs retain positional matching. Every named check must pass as part of a complete successful run. A linked Node workspace resolving to active source marks validation partial and an otherwise successful run inconclusive. The same applies if validation changes a proposed file.
+
 When the stored task manifest lists `host_owned_steps`, import can classify an acceptance criterion as `deferred_to_host`. Explicit `[host]`, `[host-owned]`, `(host)`, and `host-owned:` tags always defer. Otherwise the bridge matches the criterion against the declared steps by exact text or by database, workspace, or version-control keyword categories that are active only when the step list contains that category. A worker claim of `deferred_to_host` can defer a criterion that matches one of those dictionaries when the task declared at least one host step.
 
 `deferred_to_host` does not by itself set `review.partial`. The review records `deferredToHost`, `hasDeferredSteps`, and `deferredHostSteps` so the host agent runs those gates locally instead of opening a follow-up capsule. A worker result status of `partial`, `blocked`, or `research-only` still marks the review partial. Overall acceptance status is `blocked`, then `unmet`, then `unverified`, then `deferred_to_host` when every criterion is deferred, then `verified_with_deferred`, then `verified`.
 
 Capsules without `host_owned_steps` do not gain this classification from keywords. Their criteria stay on the v0.2 status set unless the criterion text carries an explicit host tag.
 
+Relay verifies explicit staging statements and simple pass criteria for matching checks. It leaves unsupported behavioral claims and empty acceptance lists unverified. A failed, skipped or absent validation run and legacy integrity each make a review partial.
+
 ## Integration boundary
 
+The review separates the selected local baseline changes, proposed file operations and changes introduced during validation. Integrations, follow-ups and confirmed cleanup share one writer per import. A pending integration record supports explicit recovery after process interruption. See [recovery and cleanup](../docs/cli.md#recover-interrupted-work).
+
 Import does not modify the active working tree. A local coding agent or developer reviews the staging diff, conflicts, architecture compatibility, and validation evidence before any separate integration action.
+
+New import reports record `stagedSha256` for each applied non-delete operation, computed from the normalized or merged content Relay wrote. Integration checks these bytes and the absence of deleted files before applying changes. Earlier reports without this field retain their original compatibility behavior. The import lifecycle advances to `integrated` after a successful branch commit or completed in-place application.

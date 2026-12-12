@@ -4,6 +4,18 @@ A paired A/B harness. It runs the same task headlessly (`claude -p`) under diffe
 
 ## Run it
 
+These local checks use temporary Git repositories. They make no model calls and do not write into the live grading dataset. Run them from a checkout with the historical scenario commits available.
+
+```bash
+node bench/performance.mjs              # 1k, 10k and 50k tracked files, five samples each
+node bench/metrics.mjs                  # synthetic session scans and ledger growth
+node bench/chatgpt.mjs reference        # known solutions through export, text reply, import and branch integration
+```
+
+See [local measurements](../docs/performance-results.md) for timings, quality checks and limitations. The reference runner exits unsuccessfully on a failed check, a conflict or an out-of-scope change. It reports export time, import and integration time, total time through grading, retries, test counts and estimated tokens. Use `--scenarios small-duration` for the one fixture independent of Git history.
+
+The following A/B runner uses paid model calls in `run` mode without `--dry`. Set an explicit budget and obtain approval before running a paid comparison.
+
 ```bash
 node bench/run.mjs selftest                      # no tokens: proves each scenario fails before and passes with a reference solution
 node bench/run.mjs run --scenarios _calibrate,small-duration --arms baseline,rtk,caveman,ponytail,all --reps 1 --batch pilot --dry   # prints run count + cost ceiling

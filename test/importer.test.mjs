@@ -7,6 +7,7 @@ import { runProcess } from '../src/process.mjs';
 import { exportTask } from '../src/exporter.mjs';
 import { createZip } from '../src/zip.mjs';
 import { importResult } from '../src/importer.mjs';
+import { integrateImport } from '../src/integration.mjs';
 import { formatImportReport } from '../src/reporting.mjs';
 import { AtbError } from '../src/errors.mjs';
 
@@ -72,8 +73,93 @@ test('importResult stages clean and expected-new files without mutating the acti
   assert.equal(await readFile(path.join(report.stagingRoot, 'src', 'a.js'), 'utf8'), 'export const a = 2;\n');
   assert.equal(await readFile(path.join(report.stagingRoot, 'src', 'new.js'), 'utf8'), 'export const n = 1;\n');
   assert.equal(report.stagedFiles.length, 2);
+  const review = JSON.parse(await readFile(report.reviewPath, 'utf8'));
+  assert.deepEqual(review.changedFiles, [{ status: 'M', path: 'src/a.js' }, { status: 'A', path: 'src/new.js' }]);
+  assert.match(review.diffStat, /src\/new.js/);
+  assert.equal(review.legacy_integrity, true);
+  assert.equal(review.partial, true);
+  assert.match(formatImportReport(report), /legacy_integrity/);
   assert.equal(report.acceptance.criteria[0].status, 'verified');
   assert.deepEqual(report.lifecycleHistory, ['inspected', 'staged', 'reviewed']);
+});
+
+test('integration checks every staged file before it writes to the active tree', async () => {
+  const { root, task } = await makeRepo();
+  const zip = await resultZip(root, task, [
+    { path: 'src/a.js', operation: 'modify', content: 'export const a = 2;\n' },
+    { path: 'src/new.js', operation: 'create', content: 'export const n = 1;\n' },
+  ]);
+  const report = await importResult({ repoRoot: root, resultPath: zip });
+  const staged = path.join(report.stagingRoot, 'src/new.js');
+  await writeFile(staged, 'edited later');
+  const integrate = () => integrateImport({ repoRoot: root, importId: report.importId, confirmed: true, mode: 'in-place' });
+  await assert.rejects(integrate(), { code: 'INTEGRATION_STAGING_CHANGED' });
+  assert.equal(await readFile(path.join(root, 'src/a.js'), 'utf8'), 'export const a = 1;\n');
+  assert.equal(await exists(path.join(root, 'src/new.js')), false);
+  await writeFile(staged, 'export const n = 1;\n');
+  assert.equal((await integrate()).lifecycle.state, 'integrated');
+  assert.equal(await readFile(path.join(root, 'src/new.js'), 'utf8'), 'export const n = 1;\n');
+  const show = await runProcess(process.execPath, ['bin/relay.mjs', 'task', 'show', task.taskId, '--repo', root]);
+  assert.equal(JSON.parse(show.stdout).lifecycle, 'integrated');
+});
+
+test('review separates local edits, proposed files and validation output', async () => {
+  const { root } = await makeRepo();
+  await writeFile(path.join(root, 'src/local.js'), 'local only\n');
+  await writeFile(path.join(root, 'package.json'), '{"name":"changed"}');
+  await writeFile(path.join(root, '.relay', 'config.json'), JSON.stringify({
+    validationCommands: [{ name: 'generate', command: 'node', args: ['-e', "require('fs').writeFileSync('generated.txt', 'report')"] }],
+  }));
+  const task = await exportTask({ repoRoot: root, delegationRequest: {
+    objective: 'Adjust files', work_unit: 'Update local', editable_scope: ['src/**'],
+    files: { editable: ['src/a.js', 'src/local.js'], configuration: ['package.json'] },
+  } });
+  const resultPath = await resultZip(root, task, [
+    { path: 'src/a.js', operation: 'delete' },
+    { path: 'src/local.js', operation: 'modify', content: 'updated\n' },
+  ]);
+  const report = await importResult({ repoRoot: root, resultPath });
+  const review = JSON.parse(await readFile(report.reviewPath, 'utf8'));
+  assert.deepEqual(review.changedFiles, [{ path: 'src/a.js', status: 'D' }, { path: 'src/local.js', status: 'M' }]);
+  assert.deepEqual(review.localChanges.map((f) => f.path), ['package.json', 'src/local.js']);
+  assert.deepEqual(review.validationChanges.map((f) => f.path), ['generated.txt']);
+  assert.doesNotMatch(review.diffStat, /generated.txt|package.json/);
+  assert.equal(report.validation.passed, true);
+});
+
+test('cleanup previews and removes only owned, unchanged and completed staging trees', async () => {
+  const { root, task } = await makeRepo();
+  const resultPath = await resultZip(root, task, [{ path: 'src/a.js', operation: 'modify', content: 'updated\n' }]);
+  const report = await importResult({ repoRoot: root, resultPath });
+  const { cleanupImports } = await import('../src/cleanup.mjs');
+  const cleanup = (confirmed = false) => cleanupImports({ repoRoot: root, importId: report.importId, confirmed });
+  assert.equal((await cleanup(true))[0].eligible, false);
+  assert.ok(await exists(report.stagingRoot));
+  await integrateImport({ repoRoot: root, importId: report.importId, confirmed: true, mode: 'in-place' });
+  await assert.rejects(cleanupImports({ repoRoot: root, confirmed: true }), { code: 'MISSING_ARGUMENT' });
+  const [preview] = await cleanupImports({ repoRoot: root });
+  assert.equal(preview.taskId, task.taskId);
+  assert.equal(preview.ageDays, 0);
+  assert.equal(preview.eligible, true);
+  assert.equal(preview.removed, false);
+  const edit = path.join(report.stagingRoot, 'src/a.js');
+  await writeFile(edit, 'manual\n');
+  assert.equal((await cleanup(true))[0].eligible, false);
+  assert.equal(await readFile(edit, 'utf8'), 'manual\n');
+  await writeFile(edit, 'updated\n');
+  const extra = path.join(report.stagingRoot, 'private.txt');
+  await writeFile(extra, 'manual\n');
+  assert.equal((await cleanup(true))[0].eligible, false);
+  await rm(extra);
+  const journal = path.join(path.dirname(report.reportPath), 'integration-pending.json');
+  await writeFile(journal, '{}');
+  assert.equal((await cleanup(true))[0].eligible, false);
+  await rm(journal);
+  assert.equal((await cleanup(true))[0].removed, true);
+  assert.equal(await exists(report.stagingRoot), false);
+  assert.equal((await cleanup(true))[0].removed, false);
+  assert.equal(await exists(report.receiptPath), true);
+  assert.equal(await readFile(path.join(root, 'src/a.js'), 'utf8'), 'updated\n');
 });
 
 test('importResult records observed active-tree invariance before and after staging', async () => {
@@ -153,7 +239,8 @@ test('importResult rejects a result whose source baseline does not match the sto
 });
 
 test('importResult records a rejected lifecycle for an invalid result without copying result payload metadata', async () => {
-  const { root } = await makeRepo();
+  const root = await mkdtemp(path.join(tmpdir(), 'relay-first-import-'));
+  await runProcess('git', ['init', '-b', 'main'], { cwd: root });
   const resultPath = path.join(root, 'invalid-result.zip');
   await writeFile(resultPath, createZip([{ name: 'manifest.json', data: Buffer.from('{ not json') }]));
 
@@ -169,6 +256,8 @@ test('importResult records a rejected lifecycle for an invalid result without co
   assert.equal(report.error.code, 'INVALID_RESULT_MANIFEST');
   assert.equal('resultSummary' in report, false);
   assert.equal('files' in report, false);
+  const ignored = await runProcess('git', ['check-ignore', '.relay/imports'], { cwd: root, allowFailure: true });
+  assert.equal(ignored.code, 0);
 });
 
 test('importResult records a failed staging-location lifecycle without creating a repository worktree', async () => {

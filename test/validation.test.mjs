@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, mkdir } from 'node:fs/promises';
+import { access, mkdtemp, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { buildValidationEnvironment, captureValidationSnapshot, discoverValidationCommands, runValidation, validationConfigChanged } from '../src/validation.mjs';
@@ -39,6 +39,15 @@ test('discoverValidationCommands resolves npm command shims on Windows', async (
     assert.equal(command.command, 'npm');
     assert.deepEqual(command.args, ['test']);
   }
+});
+
+test('runValidation removes its temporary home after a failed check', async () => {
+  const result = await runValidation(tmpdir(), [
+    { name: 'home', command: process.execPath, args: ['-e', 'console.log(process.env.HOME); process.exitCode = 1'] },
+  ]);
+  const home = result.results[0].stdout.trim();
+  assert.match(home, /atb-validation-home-/);
+  await assert.rejects(access(home), { code: 'ENOENT' });
 });
 
 test('runValidation captures pass and fail results without hiding later checks', async () => {

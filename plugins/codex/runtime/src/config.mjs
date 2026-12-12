@@ -124,8 +124,9 @@ export function resolveMaxTokens(explicit, config) {
 }
 
 export function resolveValidationPolicy(explicit, config) {
-  if (explicit !== undefined && explicit !== null && explicit !== '') return explicit;
-  return config?.validationPolicy ?? 'safe';
+  const policy = explicit ?? config?.validationPolicy ?? 'safe';
+  if (!Object.values(VALIDATION_POLICIES).includes(policy)) throw new AtbError('VALIDATION_POLICY_INVALID', `Unknown validation policy: ${policy}`);
+  return policy;
 }
 
 export function applyExtraHostOwnedSteps(raw, delegation, config) {

@@ -68,6 +68,10 @@ The developer and host agent remain responsible for selecting minimal sufficient
 
 The exporter scans selected files, delegation text, project fingerprint, validation commands, and the fully rendered capsule. High-confidence secrets block export. URLs, absolute paths, project identifiers, and entropy candidates are warnings that require explicit confirmation; `allow` and metadata-only `redact` decisions are recorded without mutating source content. Context estimates include the complete serialized wrapper, UTF-8 byte length, per-file contributions, and a safety margin; they are estimates, not billing data.
 
+## Acceptance criteria
+
+The delegation's `acceptance_criteria` accepts existing strings and optional objects with `text`, a unique `id`, an `owner` of `host` or `worker`, and an optional nonempty list of local command names in `checks`. Only `text` is required. Position-based IDs default to `criterion-N` and object ownership defaults to `worker`. Check names refer to existing local commands. They never add a command to the validation plan. See [workspace checks and criteria](../docs/workspace-and-criteria.md).
+
 ## Result expectation
 
 For code work, the external worker returns Result Capsule v1: a ZIP with `manifest.json`, optional `REPORT.md`, and complete changed/created files under `files/<repo-relative-path>`. The returned manifest must repeat the exact Task Capsule `task_id` and `project.base_commit`.

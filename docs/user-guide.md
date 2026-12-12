@@ -112,6 +112,8 @@ ChatGPT returns results in one of two ways:
 
 ## 5. Importing, Reviewing & Integrating
 
+See the [command and exit code reference](cli.md) and [workspace validation and acceptance criteria](workspace-and-criteria.md). The full review lists selected local changes, proposed file operations and changes made during validation separately. The hash for a proposed file covers the normalized or merged bytes Relay intends to integrate.
+
 Run:
 ```bash
 relay import <path-to-result.zip-or-reply.md> --repo . --brief
@@ -129,9 +131,17 @@ relay import <path-to-result.zip-or-reply.md> --repo . --brief
 | `UNSAFE_SYMLINK_PATH` | No | Path crosses a symlink in staging. |
 
 ### Understanding acceptance statuses
-- `verified`: Local validation passed and the criterion is backed by staged evidence.
+- `verified` means Relay has evidence for the specific criterion. For example, “src/a.js is staged” requires a staged file. “Tests pass” requires a matching test command and a complete passing run. Review behavioral requirements manually.
 - `deferred_to_host`: Criterion matches `host_owned_steps` (e.g., monorepo build, live DB, git commit/push). Run it locally — **do not** send it back via `follow-up`.
-- `unverified` / `unmet` / `blocked`: Worker-owned work is incomplete or validation failed. Use `relay follow-up <import-id> --repo .` to generate a continuation capsule from the current checkout.
+- `unverified` means Relay lacks conclusive evidence. `unmet` identifies a missing deliverable. `blocked` indicates an obstacle to verification. Inspect the reason before asking for changes. Use `relay follow-up <import-id> --repo .` for unresolved worker criteria. It reads the current checkout and omits verified and host-owned criteria.
+
+Use `relay task show <task-id>` to see the latest import attempt. Use `relay review <import-id> --brief` for an individual attempt. A `legacy_integrity` warning means the result predates mandatory per-file hashes. Inspect its files manually.
+
+### Run local checks
+
+`relay validate --dir .` uses that directory's Relay config, including `validationCommands`, `validationTimeoutMs`, and `validationPolicy`. With the prompt policy, add `--confirm-validation` after reviewing the commands. Override the policy with `--validation-policy safe|prompt|skip`. Standalone validation runs in the specified directory. A separate staging worktree may have different settings and dependencies from your checkout.
+
+Failed checks return JSON and exit code 1. Skipping checks or discovering no commands leaves `passed` as `null`. Standalone checks do not rewrite an earlier import's review.
 
 ### Never integrate before validation passes
 When staging validation passes and the diff looks clean:
@@ -139,6 +149,18 @@ When staging validation passes and the diff looks clean:
 relay integrate <import-id> --repo . --mode branch --branch feat/my-unit --confirm
 ```
 This creates the branch from `HEAD`, commits the staged files cleanly, removes the temporary integration worktree, and leaves your active working tree untouched until you merge or switch branches.
+
+Relay checks the active worktree and the retained files before integration. If the staging directory disappeared or a staged file changed, inspect the edits and import the result again. New imports record a digest after line-ending normalization and merging. Older imports lack that comparison, so review their contents again.
+
+If Git cannot commit, the CLI exits with code 1 and reports `commitError` and `integrationRoot`. Your changes remain in that worktree. Inspect them, correct the Git problem and commit the reviewed index there. Run `relay recover <import-id> --confirm` in the original repository. Relay records the commit only if its parent and tree match the saved intent. A successfully integrated import cannot be applied again.
+
+### Recover from an interruption
+
+Use the same recovery command after an interruption. Only one operation may write an import at a time. In-place recovery restores the saved original file bytes if the import had not completed. If the branch or target files changed independently, inspect the reported conflict before proceeding. Relay retains recovery data under the import directory until recovery completes. Avoid editing or sharing this data because it can contain your original local changes.
+
+### Preview retained staging
+
+Use `relay cleanup` for a read-only inventory, then `relay cleanup <import-id>` to check a single import. To remove an eligible staging worktree, use `relay cleanup <import-id> --confirm`. Relay checks the registration, checkout and recorded changes again. It keeps receipts, unfinished imports, worktrees with later edits and older worktrees without a snapshot. A separate branch worktree retained after a commit failure is outside the cleanup scope.
 
 ---
 

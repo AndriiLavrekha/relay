@@ -88,7 +88,9 @@ export async function collectContext(repoRoot, delegation, options = {}) {
     }
     const buffer = await readFile(fullPath);
     if (buffer.includes(0)) throw new AtbError('BINARY_CONTEXT_UNSUPPORTED', `Binary context is not supported in v1: ${repoPath}`);
-    const content = buffer.toString('utf8');
+    let content;
+    try { content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer); }
+    catch { throw new AtbError('INVALID_UTF8', `Selected context file is not valid UTF-8: ${repoPath}`); }
     embeddedBytes += buffer.length;
     files.push({
       path: repoPath,
@@ -226,7 +228,7 @@ export async function evaluateContextCoverage(repoRoot, delegation, selectedFile
   const discoveryError = !tracked.ok || !untracked.ok
     ? [tracked.error, untracked.error].filter(Boolean).join('; ')
     : null;
-  const hasGaps = totalOmittedCount > 0 || scopeViolations.length > 0 || missingRepoPaths.length > 0 || Boolean(discoveryError);
+  const hasGaps = candidateScanCapped || totalOmittedCount > 0 || scopeViolations.length > 0 || missingRepoPaths.length > 0 || Boolean(discoveryError);
   return {
     hasGaps,
     totalOmittedCount,
